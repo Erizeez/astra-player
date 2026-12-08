@@ -30,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -40,11 +41,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.astra.player.R
 import com.astra.player.data.AstraDatabase
 import com.astra.player.model.FileSortField
@@ -55,6 +60,7 @@ import com.astra.player.model.SortDirection
 import com.astra.player.model.SourceProtocol
 import com.astra.player.model.formatByteSize
 import com.astra.player.model.formatDurationMs
+import com.astra.player.platform.StoragePermissions
 import com.astra.player.player.AstraUiState
 import com.astra.player.player.PlayerController
 import com.astra.player.player.ServerReachability
@@ -97,6 +103,36 @@ fun LibraryScreen(
     onRequestVaultPinDialog: (VaultPinDialogMode) -> Unit,
 ) {
     val queueSummary by controller.previewQueueSummaryFlow.collectAsState()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var autoRequestedLocalPerm by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                controller.refreshLocalPermissionState(refreshIfChanged = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(
+        state.activeDestination,
+        state.hasLocalMediaPermission,
+        state.showOnboarding,
+        state.isAppLocked,
+    ) {
+        if (!state.showOnboarding &&
+            !state.isAppLocked &&
+            state.activeDestination == SidebarDestination.LOCAL &&
+            !state.hasLocalMediaPermission &&
+            !autoRequestedLocalPerm
+        ) {
+            autoRequestedLocalPerm = true
+            StoragePermissions.requestMediaPermission(context, allowSettingsFallback = false)
+        }
+    }
 
     Row(modifier = Modifier.fillMaxSize()) {
         // Native PICO SideNavigation following official restoration baseline
@@ -650,8 +686,58 @@ private fun ColumnScope.DirectoryBrowserView(
         }
 
         if (visibleEntries.isEmpty()) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("空目录", color = PicoTheme.colorScheme.labelSecondary)
+            val context = LocalContext.current
+            if (state.activeDestination == SidebarDestination.LOCAL && !state.hasLocalMediaPermission) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 32.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_astra_folder),
+                            contentDescription = "本机存储权限",
+                            modifier = Modifier.size(44.dp),
+                            tint = PicoTheme.colorScheme.interaction,
+                        )
+                        Text(
+                            text = "需要本机视频读取权限",
+                            style = PicoTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "请先授予读取本机视频的权限，方可显示头显 Movies / Download 中的测试与本地视频（如需自动发现同目录 .srt/.ass 外挂字幕，可一并开启全部文件权限）",
+                            style = PicoTheme.typography.bodySmall,
+                            color = PicoTheme.colorScheme.labelSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = {
+                                    StoragePermissions.requestMediaPermission(context, allowSettingsFallback = true)
+                                },
+                                size = ButtonDefaults.Small,
+                                colors = AstraButtonStyles.primaryButtonColors(),
+                            ) { Text("授予视频读取权限") }
+
+                            Button(
+                                onClick = { StoragePermissions.openAllFilesPermissionSettings(context) },
+                                size = ButtonDefaults.Small,
+                                colors = AstraButtonStyles.secondaryButtonColors(),
+                            ) { Text("开启全部文件权限") }
+
+                            Button(
+                                onClick = { controller.refreshLocalPermissionState(refreshIfChanged = true) },
+                                size = ButtonDefaults.Small,
+                                colors = AstraButtonStyles.secondaryButtonColors(),
+                            ) { Text("刷新") }
+                        }
+                    }
+                }
+            } else {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text("空目录", color = PicoTheme.colorScheme.labelSecondary)
+                }
             }
             return
         }

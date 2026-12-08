@@ -1,6 +1,7 @@
 package com.astra.player.vr
 
 import com.astra.player.model.VideoProjection
+import com.astra.player.player.AstraSpatialAudioMode
 import com.astra.player.player.AstraUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,9 +13,14 @@ import kotlin.math.sqrt
 class StageViewTransformTest {
 
     @Test
-    fun `default ui state keeps view orientation locked and centered`() {
+    fun `default ui state keeps view orientation locked and enhancement off`() {
         val state = AstraUiState()
         assertTrue(state.isViewOrientationLocked)
+        assertFalse(state.videoSharpenEnabled)
+        assertEquals(1.0f, state.stageImmersionRatio, 1e-4f)
+        assertEquals(0.0f, state.lastPassthroughImmersionRatio, 1e-4f)
+        assertEquals(0f, state.stereoDisparity, 1e-4f)
+        assertEquals(AstraSpatialAudioMode.AUTO, state.spatialAudioMode)
         val orientation = StageViewOrientation()
         assertEquals(0f, orientation.yawDeg, 1e-4f)
         assertEquals(0f, orientation.pitchDeg, 1e-4f)
@@ -95,5 +101,22 @@ class StageViewTransformTest {
         }
         // Directly behind viewer (0, 0, +R) must be sealed
         assertTrue(mesh.positions.any { it[2] > mesh.radiusMeters - 0.1f })
+    }
+
+    @Test
+    fun `progressive dimming mode and 360 shell behave consistently`() {
+        assertEquals(StageViewTransform.DimmingRenderMode.OFF, StageViewTransform.resolveDimmingRenderMode(0f))
+        assertEquals(StageViewTransform.DimmingRenderMode.TRANSPARENT, StageViewTransform.resolveDimmingRenderMode(0.35f))
+        assertEquals(StageViewTransform.DimmingRenderMode.OPAQUE, StageViewTransform.resolveDimmingRenderMode(1.0f))
+
+        val sphere = StageViewTransform.buildFullSphereMeshData()
+        assertTrue(sphere.positions.any { it[2] > sphere.radiusMeters - 0.5f })
+        assertTrue(sphere.positions.any { it[2] < -sphere.radiusMeters + 0.5f })
+        assertTrue(sphere.positions.any { it[1] > sphere.radiusMeters - 0.5f })
+        assertTrue(sphere.positions.any { it[1] < -sphere.radiusMeters + 0.5f })
+
+        assertEquals(-40f, StageViewTransform.clampStereoDisparity(-99f), 1e-4f)
+        assertEquals(40f, StageViewTransform.clampStereoDisparity(99f), 1e-4f)
+        assertEquals(0f, StageViewTransform.clampStereoDisparity(Float.NaN), 1e-4f)
     }
 }

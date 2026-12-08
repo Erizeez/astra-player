@@ -3,6 +3,7 @@ package com.astra.player.vr
 import com.astra.player.model.VideoProjection
 import com.pico.spatial.core.ecs.BoundingBox
 import com.pico.spatial.core.ecs.ModelEntity
+import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.MaterialCullingMode
 import com.pico.spatial.core.ecs.resource.MeshModel
@@ -45,6 +46,11 @@ object StageViewTransform {
     const val CINEMA_BASE_OFFSET_Y_METERS = 0.10f
     const val CINEMA_DISTANCE_METERS = 3.4f
     const val BACKDROP_RADIUS_METERS = 18.25f
+    const val DIMMING_SHELL_RADIUS_METERS = 19.6f
+    const val OPAQUE_IMMERSION_THRESHOLD = 0.995f
+    const val TRANSPARENT_IMMERSION_MIN = 0.005f
+    const val MIN_STEREO_DISPARITY = -40f
+    const val MAX_STEREO_DISPARITY = 40f
 
     const val DRAG_SENSITIVITY_DEG_PER_METER = 180f
     const val MAX_DRAG_STEP_DEG = 24f
@@ -148,7 +154,159 @@ object StageViewTransform {
     fun shouldShowOpaqueBlackBackdrop(
         projection: VideoProjection,
         usePassthroughInStage: Boolean,
-    ): Boolean = !usePassthroughInStage && backdropFovDegrees(projection) != null
+        stageImmersionRatio: Float = if (usePassthroughInStage) 0f else 1f,
+    ): Boolean = stageImmersionRatio >= OPAQUE_IMMERSION_THRESHOLD && backdropFovDegrees(projection) != null
+
+    fun clampStereoDisparity(disparity: Float): Float =
+        if (disparity.isFinite()) disparity.coerceIn(MIN_STEREO_DISPARITY, MAX_STEREO_DISPARITY) else 0f
+
+    enum class DimmingRenderMode {
+        OFF,
+        TRANSPARENT,
+        OPAQUE,
+    }
+
+    fun resolveDimmingRenderMode(immersionRatio: Float): DimmingRenderMode {
+        val ratio = if (immersionRatio.isFinite()) immersionRatio.coerceIn(0f, 1f) else 1f
+        return when {
+            ratio >= OPAQUE_IMMERSION_THRESHOLD -> DimmingRenderMode.OPAQUE
+            ratio <= TRANSPARENT_IMMERSION_MIN -> DimmingRenderMode.OFF
+            else -> DimmingRenderMode.TRANSPARENT
+        }
+    }
+
+    /**
+     * Builds a closed 360° inward-facing sphere for zero-flicker progressive immersion dimming
+     * (`StageStyle.Mixed` + continuous `0%..100%` theater darkness without restarting the Stage).
+     */
+    fun buildFullSphereMeshData(
+        radiusMeters: Float = DIMMING_SHELL_RADIUS_METERS,
+        latSegments: Int = 20,
+        lonSegments: Int = 36,
+    ): BackdropMeshData {
+        val positions = ArrayList<FloatArray>((latSegments + 1) * (lonSegments + 1))
+        val normals = ArrayList<FloatArray>((latSegments + 1) * (lonSegments + 1))
+        val indices = ArrayList<Int>(latSegments * lonSegments * 6)
+
+        for (lat in 0..latSegments) {
+            val v = lat.toDouble() / latSegments
+            val phi = (v - 0.5) * PI
+            val cosPhi = cos(phi)
+            val sinPhi = sin(phi)
+            for (lon in 0..lonSegments) {
+                val u = lon.toDouble() / lonSegments
+                val theta = u * 2.0 * PI
+                val nx = (cosPhi * sin(theta)).toFloat()
+                val ny = sinPhi.toFloat()
+                val nz = (-cosPhi * cos(theta)).toFloat()
+                positions += floatArrayOf(nx * radiusMeters, ny * radiusMeters, nz * radiusMeters)
+                normals += floatArrayOf(-nx, -ny, -nz)
+            }
+        }
+
+        val stride = lonSegments + 1
+        for (lat in 0 until latSegments) {
+            for (lon in 0 until lonSegments) {
+                val v00 = lat * stride + lon
+                val v10 = (lat + 1) * stride + lon
+                val v01 = v00 + 1
+                val v11 = v10 + 1
+                indices += v00
+                indices += v10
+                indices += v01
+                indices += v10
+                indices += v11
+                indices += v01
+            }
+        }
+
+        return BackdropMeshData(
+            fovDegrees = 360,
+            radiusMeters = radiusMeters,
+            positions = positions,
+            normals = normals,
+            triangleIndices = indices,
+        )
+    }
+
+    data class DimmingShellBundle(
+        val opaqueShell: ModelEntity,
+        val transparentShell: ModelEntity,
+        val transparentMaterial: UnlitMaterial,
+    )
+
+    fun createEnvironmentDimmingShells(
+        radiusMeters: Float = DIMMING_SHELL_RADIUS_METERS,
+    ): DimmingShellBundle {
+        val data = buildFullSphereMeshData(radiusMeters = radiusMeters)
+        val meshModel = MeshModel(
+            positions = data.positions.map { Vector3(it[0], it[1], it[2]) },
+            normals = data.normals.map { Vector3(it[0], it[1], it[2]) },
+            triangleIndices = data.triangleIndices,
+        )
+        val bounds = BoundingBox(
+            center = Vector3(0f, 0f, 0f),
+            halfExtent = Vector3(radiusMeters, radiusMeters, radiusMeters),
+        )
+        val mesh = MeshResource.createWithMeshModel(
+            model = meshModel,
+            bounds = bounds,
+            name = "astra_environment_dimming_sphere",
+        )
+        val opaqueMaterial = UnlitMaterial.create(BlendingMode.OPAQUE).apply {
+            setBaseColor(Color4(0f, 0f, 0f, 1f))
+            setApplyToneMapping(false)
+            setCullingMode(MaterialCullingMode.NONE)
+            setDepthTest(true)
+            setDepthWrite(true)
+        }
+        val transparentMaterial = UnlitMaterial.create(BlendingMode.TRANSPARENT).apply {
+            setBaseColor(Color4(0f, 0f, 0f, 1f))
+            setOpacity(0.35f)
+            setApplyToneMapping(false)
+            setCullingMode(MaterialCullingMode.NONE)
+            setDepthTest(true)
+            setDepthWrite(false)
+        }
+        val opaqueShell = ModelEntity(mesh, opaqueMaterial).apply {
+            setName("AstraOpaqueEnvironmentShell")
+            enabled = true
+        }
+        val transparentShell = ModelEntity(mesh, transparentMaterial).apply {
+            setName("AstraTransparentEnvironmentShell")
+            enabled = false
+        }
+        return DimmingShellBundle(
+            opaqueShell = opaqueShell,
+            transparentShell = transparentShell,
+            transparentMaterial = transparentMaterial,
+        )
+    }
+
+    fun applyEnvironmentImmersion(
+        shells: DimmingShellBundle,
+        immersionRatio: Float,
+    ) {
+        val ratio = if (immersionRatio.isFinite()) immersionRatio.coerceIn(0f, 1f) else 1f
+        val pos = Vector3(0f, EYE_HEIGHT_METERS, 0f)
+        when (resolveDimmingRenderMode(ratio)) {
+            DimmingRenderMode.OPAQUE -> {
+                shells.opaqueShell.enabled = true
+                shells.opaqueShell.components[TransformComponent::class.java]?.setPosition(pos)
+                shells.transparentShell.enabled = false
+            }
+            DimmingRenderMode.TRANSPARENT -> {
+                shells.opaqueShell.enabled = false
+                shells.transparentMaterial.setOpacity(ratio)
+                shells.transparentShell.enabled = true
+                shells.transparentShell.components[TransformComponent::class.java]?.setPosition(pos)
+            }
+            DimmingRenderMode.OFF -> {
+                shells.opaqueShell.enabled = false
+                shells.transparentShell.enabled = false
+            }
+        }
+    }
 
     /**
      * Builds the complementary rear spherical cap centered on `+Z` (behind the viewer) so partial-FOV

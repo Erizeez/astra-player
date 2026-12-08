@@ -27,6 +27,7 @@ import com.astra.player.model.VaultLockPolicy
 import com.astra.player.model.VirtualFile
 import com.astra.player.model.VrFormatDecision
 import com.astra.player.model.VrFormatSpec
+import com.astra.player.platform.StoragePermissions
 import com.astra.player.preview.LoadedPreviewStrip
 import com.astra.player.preview.PreviewCacheStore
 import com.astra.player.preview.PreviewQueueSummary
@@ -103,8 +104,15 @@ data class AstraUiState(
     val isImmersiveStageOpen: Boolean = false,
     val isStageSwitching: Boolean = false,
     val usePassthroughInStage: Boolean = false,
+    val stageImmersionRatio: Float = 1.0f,
+    val lastPassthroughImmersionRatio: Float = 0.0f,
     val hideHandsInStage: Boolean = false,
     val isViewOrientationLocked: Boolean = true,
+    val stereoDisparity: Float = 0f,
+    val spatialAudioMode: AstraSpatialAudioMode = AstraSpatialAudioMode.AUTO,
+    val spatialAudioFallbackHint: String? = null,
+    val videoSharpenEnabled: Boolean = false,
+    val videoSharpenStrength: Float = VideoEnhanceRuntimeParams.DEFAULT_SHARPEN_STRENGTH,
     val autoImmersiveRequestToken: Int = 0,
     val stageSwitchRequestToken: Int = 0,
     val requestedPassthrough: Boolean = false,
@@ -129,6 +137,8 @@ data class AstraUiState(
     val skipBlackCoverFrames: Boolean = true,
     val isLoadingDir: Boolean = false,
     val browserError: String? = null,
+    val hasLocalMediaPermission: Boolean = true,
+    val hasAllFilesPermission: Boolean = false,
     val recentHistory: List<PlaybackHistoryItem> = emptyList(),
     val favoriteDirs: List<FavoriteDirItem> = emptyList(),
     val frequentDirs: List<FrequentDirItem> = emptyList(),
@@ -381,6 +391,7 @@ class PlayerController(context: Context) {
         val vaultEnabled = vaultStore.isVaultEnabled()
         val vaultPinLength = vaultStore.getPinLength()
         val vaultPolicy = vaultStore.getAutoLockPolicy()
+        val permSnap = StoragePermissions.checkSnapshot(appContext)
 
         previewManager.setMultiFrameLibraryPreviewEnabled(savedMultiFrameEnabled)
         previewManager.setSkipBlackCoverFrames(savedSkipBlack)
@@ -388,6 +399,8 @@ class PlayerController(context: Context) {
 
         _uiState.update {
             it.copy(
+                hasLocalMediaPermission = permSnap.hasMediaReadPermission,
+                hasAllFilesPermission = permSnap.hasAllFilesPermission,
                 hideHandsInStage = savedHideHands,
                 sortSpec = FileSortSpec(savedSortField, savedSortDir),
                 libraryViewMode = savedViewMode,
@@ -1202,7 +1215,7 @@ class PlayerController(context: Context) {
                     runCatching {
                         nav.openStage(
                             IMMERSIVE_STAGE_ID,
-                            style = StageStyle.Full,
+                            style = StageStyle.Mixed,
                             upperLimbRenderMode = upperLimbMode,
                         )
                     }
@@ -1241,12 +1254,18 @@ class PlayerController(context: Context) {
 
         _progressFlow.value = PlaybackProgressState(positionMs = 0L, durationMs = 0L, bufferedMs = 0L)
         _viewOrientationFlow.value = StageViewOrientation()
+        engine.setStereoDisparity(0f)
+        engine.updateEnhanceStereoLayout(fastDecision.spec.stereoLayout)
+        val audioCfg = engine.setSpatialAudioMode(_uiState.value.spatialAudioMode)
         _uiState.update {
             it.copy(
                 isPlayerOpen = true,
                 isImmersiveStageOpen = directStageOpened,
                 usePassthroughInStage = false,
+                stageImmersionRatio = 1.0f,
                 isViewOrientationLocked = true,
+                stereoDisparity = 0f,
+                spatialAudioFallbackHint = audioCfg.fallbackReason,
                 autoImmersiveRequestToken = if (directStageOpened) it.autoImmersiveRequestToken else it.autoImmersiveRequestToken + 1,
                 currentFile = file,
                 hasPreviousVideo = hasPrevNow,
@@ -1519,6 +1538,7 @@ class PlayerController(context: Context) {
                 vrDetector.saveUserOverride(file, spec)
             }
         }
+        engine.updateEnhanceStereoLayout(spec.stereoLayout)
         engine.switchBackendIfNeeded(wantMvHevc = spec.stereoLayout == com.astra.player.model.StereoLayout.MV_HEVC)
         rebindActiveVideoEntity()
     }
@@ -1687,6 +1707,62 @@ class PlayerController(context: Context) {
         _viewOrientationFlow.value = StageViewOrientation()
     }
 
+    fun setStereoDisparity(disparity: Float) {
+        val clamped = StageViewTransform.clampStereoDisparity(disparity)
+        if (_uiState.value.stereoDisparity == clamped) return
+        _uiState.update { it.copy(stereoDisparity = clamped) }
+        engine.setStereoDisparity(clamped)
+    }
+
+    fun setSpatialAudioMode(mode: AstraSpatialAudioMode) {
+        val resolved = engine.setSpatialAudioMode(mode)
+        _uiState.update {
+            it.copy(
+                spatialAudioMode = mode,
+                spatialAudioFallbackHint = resolved.fallbackReason,
+            )
+        }
+    }
+
+    fun setVideoEnhance(enabled: Boolean, strength: Float = _uiState.value.videoSharpenStrength) {
+        val clampedStrength = strength.coerceIn(0f, 1f)
+        val layout = _uiState.value.vrDecision.spec.stereoLayout
+        _uiState.update {
+            it.copy(
+                videoSharpenEnabled = enabled,
+                videoSharpenStrength = clampedStrength,
+            )
+        }
+        engine.setVideoEnhanceConfig(
+            enabled = enabled,
+            strength = clampedStrength,
+            stereoLayout = layout,
+        )
+    }
+
+    fun setStageImmersionRatio(ratio: Float) {
+        val clamped = if (ratio.isFinite()) ratio.coerceIn(0f, 1f) else 1f
+        val isPassthrough = clamped < StageViewTransform.OPAQUE_IMMERSION_THRESHOLD
+        _uiState.update { state ->
+            val rememberedPassthrough = if (isPassthrough) clamped else state.lastPassthroughImmersionRatio
+            state.copy(
+                stageImmersionRatio = clamped,
+                lastPassthroughImmersionRatio = rememberedPassthrough,
+                usePassthroughInStage = isPassthrough,
+                requestedPassthrough = isPassthrough,
+            )
+        }
+    }
+
+    fun togglePassthroughMode(enablePassthrough: Boolean) {
+        val targetRatio = if (enablePassthrough) {
+            _uiState.value.lastPassthroughImmersionRatio.coerceIn(0f, 0.85f)
+        } else {
+            1.0f
+        }
+        setStageImmersionRatio(targetRatio)
+    }
+
     private var isSwitchingStageStyle = false
     private var isClosingOldStageForSwitch = false
     private var isExitingStage = false
@@ -1755,46 +1831,11 @@ class PlayerController(context: Context) {
     }
 
     fun switchImmersiveStageStyle(stageNavigator: SpatialNavigator?, passthrough: Boolean) {
-        if (isSwitchingStageStyle || isExitingStage) return
-        if (_uiState.value.usePassthroughInStage == passthrough && immersiveVideoEntity != null) return
-        scope.launch {
-            val nav = mainWindowNavigator ?: stageNavigator ?: return@launch
-            val style = if (passthrough) StageStyle.Mixed else StageStyle.Full
-            isSwitchingStageStyle = true
-            isClosingOldStageForSwitch = true
-            _uiState.update { it.copy(isStageSwitching = true) }
-            val disposeSignal = CompletableDeferred<Unit>()
-            pendingStageDisposeSignal = disposeSignal
-            try {
-                // Immediately detach the old dome entity so two hemispheres can never overlap
-                engine.detachActiveVideoEntity()
-                val hadMountedStage = immersiveVideoEntity != null
-                runCatching { (stageNavigator ?: nav).closeStage() }
-                if (hadMountedStage) {
-                    // PICO OS takes ~600-800ms to finish Stage onContainerDestroy; wait for actual dispose
-                    withTimeoutOrNull(1_500L) { disposeSignal.await() }
-                }
-                delay(80L)
-                isClosingOldStageForSwitch = false
-                val res = runCatching {
-                    nav.openStage(
-                        IMMERSIVE_STAGE_ID,
-                        style = style,
-                        upperLimbRenderMode = currentUpperLimbRenderMode(),
-                    )
-                }.getOrNull()
-                Log.i(TAG, "switchImmersiveStageStyle style=$style result=$res")
-                setImmersiveStageOpen(true, passthrough = passthrough)
-            } finally {
-                if (pendingStageDisposeSignal === disposeSignal) {
-                    pendingStageDisposeSignal = null
-                }
-                isClosingOldStageForSwitch = false
-                isSwitchingStageStyle = false
-                _uiState.update { it.copy(isStageSwitching = false) }
-                rebindActiveVideoEntity()
-            }
-        }
+        if (isExitingStage) return
+        // With StageStyle.Mixed + zero-flicker 360° dimming shells, passthrough switches instantaneously
+        // with zero Stage restart or playback interruption.
+        togglePassthroughMode(passthrough)
+        val _ignored = stageNavigator
     }
 
     fun requestStageStyleSwitch(passthrough: Boolean) {
@@ -2135,11 +2176,16 @@ class PlayerController(context: Context) {
         subtitleManager.clear()
         _progressFlow.value = PlaybackProgressState()
         _viewOrientationFlow.value = StageViewOrientation()
+        engine.setStereoDisparity(0f)
         _uiState.update {
             it.copy(
                 isPlayerOpen = false,
                 isImmersiveStageOpen = false,
                 isViewOrientationLocked = true,
+                usePassthroughInStage = false,
+                stageImmersionRatio = 1.0f,
+                stereoDisparity = 0f,
+                spatialAudioFallbackHint = null,
                 currentFile = null,
                 activeSubtitleText = null,
                 playbackError = null,
@@ -2163,7 +2209,33 @@ class PlayerController(context: Context) {
         }
     }
 
+    fun refreshLocalPermissionState(refreshIfChanged: Boolean = true) {
+        val snap = StoragePermissions.checkSnapshot(appContext)
+        val prev = _uiState.value
+        val changed = snap.hasMediaReadPermission != prev.hasLocalMediaPermission ||
+            snap.hasAllFilesPermission != prev.hasAllFilesPermission
+        if (changed) {
+            _uiState.update {
+                it.copy(
+                    hasLocalMediaPermission = snap.hasMediaReadPermission,
+                    hasAllFilesPermission = snap.hasAllFilesPermission,
+                )
+            }
+        }
+        if (refreshIfChanged &&
+            prev.activeDestination == SidebarDestination.LOCAL &&
+            (changed || (snap.hasMediaReadPermission && prev.entries.isEmpty()))
+        ) {
+            if (prev.currentDirUri != null) {
+                refreshCurrentDirectory()
+            } else {
+                selectLocalSource()
+            }
+        }
+    }
+
     fun onProcessForegrounded() {
+        refreshLocalPermissionState(refreshIfChanged = true)
         backgroundLockJob?.cancel()
         backgroundLockJob = null
         val bgAt = backgroundedAtElapsedMs

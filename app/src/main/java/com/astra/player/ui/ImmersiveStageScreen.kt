@@ -169,9 +169,10 @@ fun ImmersiveStageScreen() {
 
     val domeEntity = remember { Entity().apply { setName("AstraImmersiveVideoEntity") } }
 
-    // Complementary solid black rear shells for 180° / Fisheye 180°–220° domes so the space
-    // behind the partial-FOV video is sealed pure black (not transparent) in immersive playback.
+    // Complementary solid black rear shells for 180° / Fisheye 180°–220° domes + zero-flicker
+    // 360° progressive dimming shells (Mixed VST 0% <-> pure black cinema/VR 100%).
     val backdropEntities = remember { StageViewTransform.createBlackBackdropEntities() }
+    val dimmingShells = remember { StageViewTransform.createEnvironmentDimmingShells() }
 
     // 6 invisible omnidirectional tap-catcher planes surrounding eye position (radius 2.4m, behind the 1.45m control card)
     // so tapping/trigger-clicking anywhere on the video reliably reveals or hides the control card.
@@ -183,6 +184,8 @@ fun ImmersiveStageScreen() {
             controller.onImmersiveStageDisposed(domeEntity)
             domeEntity.destroy()
             backdropEntities.values.forEach { runCatching { it.destroy() } }
+            runCatching { dimmingShells.opaqueShell.destroy() }
+            runCatching { dimmingShells.transparentShell.destroy() }
             tapWalls.forEach { runCatching { it.destroy() } }
         }
     }
@@ -338,10 +341,7 @@ fun ImmersiveStageScreen() {
                                 controller.exitImmersiveStage(stageNavigator = stageNavigator, closePlayer = true)
                             },
                             onTogglePassthrough = { passthrough ->
-                                controller.switchImmersiveStageStyle(
-                                    stageNavigator = stageNavigator,
-                                    passthrough = passthrough,
-                                )
+                                controller.togglePassthroughMode(passthrough)
                             },
                             onToggleHideHands = { hidden ->
                                 controller.setHideHandsInStage(hidden)
@@ -360,6 +360,8 @@ fun ImmersiveStageScreen() {
         initial = { content, attachments ->
             content.addEntity(domeEntity)
             backdropEntities.values.forEach { content.addEntity(it) }
+            content.addEntity(dimmingShells.opaqueShell)
+            content.addEntity(dimmingShells.transparentShell)
             tapWalls.forEach { content.addEntity(it) }
 
             attachments.entity(STAGE_SUBTITLE_ID)?.apply {
@@ -399,9 +401,15 @@ fun ImmersiveStageScreen() {
                 }
             }
 
+            StageViewTransform.applyEnvironmentImmersion(
+                shells = dimmingShells,
+                immersionRatio = state.stageImmersionRatio,
+            )
+
             val showBackdrop = StageViewTransform.shouldShowOpaqueBlackBackdrop(
                 projection = currentProjection,
                 usePassthroughInStage = state.usePassthroughInStage,
+                stageImmersionRatio = state.stageImmersionRatio,
             )
             val activeBackdropFov = if (showBackdrop) {
                 StageViewTransform.backdropFovDegrees(currentProjection)

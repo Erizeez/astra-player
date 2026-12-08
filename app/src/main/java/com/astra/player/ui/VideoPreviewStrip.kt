@@ -220,7 +220,7 @@ fun FloatingScrubPreviewOverlay(
 
     val containerMod = if (applyViewGlassMaterial) {
         modifier
-            .width(860.dp)
+            .width(900.dp)
             .clip(RoundedCornerShape(22.dp))
             .backgroundMaterial(
                 enable = true,
@@ -230,7 +230,7 @@ fun FloatingScrubPreviewOverlay(
             .padding(horizontal = 14.dp, vertical = 10.dp)
     } else {
         modifier
-            .width(860.dp)
+            .width(900.dp)
             .padding(horizontal = 14.dp, vertical = 10.dp)
     }
 

@@ -97,10 +97,10 @@ fun PlanarPlayerScreen(
             if (!state.isImmersiveStageOpen) {
                 navigator.openStage(
                     PlayerController.IMMERSIVE_STAGE_ID,
-                    style = StageStyle.Full,
+                    style = StageStyle.Mixed,
                     upperLimbRenderMode = controller.currentUpperLimbRenderMode(),
                 )
-                controller.setImmersiveStageOpen(true, passthrough = false)
+                controller.setImmersiveStageOpen(true, passthrough = state.usePassthroughInStage)
             }
         }
     }
@@ -247,10 +247,7 @@ fun PlanarPlayerScreen(
                         }
                     },
                     onTogglePassthrough = { passthrough ->
-                        controller.switchImmersiveStageStyle(
-                            stageNavigator = navigator,
-                            passthrough = passthrough,
-                        )
+                        controller.togglePassthroughMode(passthrough)
                     },
                     onToggleHideHands = { hidden ->
                         controller.setHideHandsInStage(hidden)

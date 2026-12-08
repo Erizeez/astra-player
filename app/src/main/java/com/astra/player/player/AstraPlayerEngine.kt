@@ -21,6 +21,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
@@ -97,6 +99,7 @@ class AstraPlayerEngine(
     private val trackSelector = DefaultTrackSelector(appContext)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scrubCoalescer = ScrubSeekCoalescer(minStepMs = 60L)
+    private val spatialAudioBridge = SpatialAudioBridge(appContext)
 
     @Volatile
     private var activeBackend: ActiveBackend = ActiveBackend.EXO_PLAYER
@@ -104,6 +107,14 @@ class AstraPlayerEngine(
     private var exoPlayer: ExoPlayer? = null
     private var surfaceRenderTexture: SurfaceRenderTexture? = null
     private var boundSurface: Surface? = null
+
+    @Volatile
+    private var stereoDisparity: Float = 0f
+    @Volatile
+    private var videoEnhanceEnabled: Boolean = false
+    @Volatile
+    private var videoEnhanceParams = VideoEnhanceRuntimeParams()
+    private val sharpenGlEffect = VideoSharpenGlEffect { videoEnhanceParams }
 
     // Native PICO OS 6 CypressMediaPlayer backend used exclusively for double-buffer MV-HEVC
     private var cypressPlayer: CypressMediaPlayer? = null
@@ -132,13 +143,25 @@ class AstraPlayerEngine(
 
     private var activeMesh: MeshResource? = null
     private var activeMaterial: VideoMaterial? = null
+    private var activeVideoComponent: VideoComponent? = null
+    private var activeCypressComponent: VideoPlayerComponent? = null
     private var lastBoundSignature: String? = null
     private var lastBoundEntity: Entity? = null
 
     fun ensureInitialized() {
         if (exoPlayer != null) return
 
-        val renderersFactory = DefaultRenderersFactory(appContext)
+        val renderersFactory = object : DefaultRenderersFactory(appContext) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioTrackProvider(spatialAudioBridge.createAudioTrackProvider())
+                .build()
+        }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
             .forceEnableMediaCodecAsynchronousQueueing()
@@ -155,7 +178,7 @@ class AstraPlayerEngine(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
-        val dataSourceFactory = VfsDataSource.Factory(vfsRegistry, streamHolder)
+        val dataSourceFactory = VfsDataSource.Factory(vfsRegistry, streamHolder, appContext)
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
             .setDataSourceFactory(dataSourceFactory)
 
@@ -167,6 +190,9 @@ class AstraPlayerEngine(
 
         player.addListener(playerListener)
         player.setVideoFrameMetadataListener(videoFrameMetadataListener)
+        if (videoEnhanceEnabled) {
+            player.setVideoEffects(listOf(sharpenGlEffect))
+        }
         exoPlayer = player
 
         ensureSurfaceCreated()
@@ -200,6 +226,9 @@ class AstraPlayerEngine(
         if (lastBoundEntity === entity) {
             lastBoundEntity = null
             lastBoundSignature = null
+            activeVideoComponent = null
+            activeCypressComponent = null
+            spatialAudioBridge.setActiveEntity(null)
         }
     }
 
@@ -235,6 +264,7 @@ class AstraPlayerEngine(
             "$lastVideoWidth|$lastVideoHeight|$lastPixelRatio|$screenWidthMeters|$domeRadiusMeters"
         if (lastBoundEntity === entity && lastBoundSignature == bindSig && activeMesh != null) {
             runCatching { entity.enabled = true }
+            spatialAudioBridge.setActiveEntity(entity)
             return
         }
 
@@ -277,12 +307,18 @@ class AstraPlayerEngine(
             )
             val component = VideoPlayerComponent(cp, mesh, material)
             component.setDisplayMode(if (spec.force2D) DisplayMode.MONO else DisplayMode.STEREO)
+            if (!spec.force2D) {
+                component.setStereoDisparity(stereoDisparity.coerceIn(-40f, 40f))
+            }
             entity.components.set(component)
             runCatching { entity.enabled = true }
             activeMesh = mesh
             activeMaterial = material
+            activeCypressComponent = component
+            activeVideoComponent = null
             lastBoundEntity = entity
             lastBoundSignature = bindSig
+            spatialAudioBridge.setActiveEntity(entity)
             if (cypressNeedsPrepare && cp.valid) {
                 cypressNeedsPrepare = false
                 runCatching { cp.prepareAsync() }
@@ -306,13 +342,91 @@ class AstraPlayerEngine(
         val component = VideoComponent(mesh, material)
         if (spec.stereoLayout.isStereo) {
             component.setDisplayMode(if (spec.force2D) DisplayMode.MONO else DisplayMode.STEREO)
+            if (!spec.force2D) {
+                component.setStereoDisparity(stereoDisparity.coerceIn(-40f, 40f))
+            }
         }
         entity.components.set(component)
         runCatching { entity.enabled = true }
         activeMesh = mesh
         activeMaterial = material
+        activeVideoComponent = component
+        activeCypressComponent = null
         lastBoundEntity = entity
         lastBoundSignature = bindSig
+        spatialAudioBridge.setActiveEntity(entity)
+    }
+
+    fun setStereoDisparity(disparity: Float) {
+        val clamped = disparity.coerceIn(-40f, 40f)
+        stereoDisparity = clamped
+        activeVideoComponent?.let { runCatching { it.setStereoDisparity(clamped) } }
+        activeCypressComponent?.let { runCatching { it.setStereoDisparity(clamped) } }
+    }
+
+    fun setSpatialAudioMode(mode: AstraSpatialAudioMode): ResolvedSpatialAudioConfig {
+        val needsReload = spatialAudioBridge.setMode(mode)
+        if (needsReload && activeBackend == ActiveBackend.EXO_PLAYER) {
+            val uri = activeUriString
+            val player = exoPlayer
+            if (uri != null && player != null && player.playbackState != Player.STATE_IDLE) {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val playWhenReady = player.playWhenReady
+                openExoMediaInternal(uri, pos)
+                player.playWhenReady = playWhenReady
+            }
+        }
+        return spatialAudioBridge.currentResolvedConfig()
+    }
+
+    fun getSpatialAudioResolvedConfig(): ResolvedSpatialAudioConfig =
+        spatialAudioBridge.currentResolvedConfig()
+
+    fun setVideoEnhanceConfig(enabled: Boolean, strength: Float, stereoLayout: StereoLayout) {
+        videoEnhanceParams = videoEnhanceParams.copy(
+            sharpenStrength = strength.coerceIn(0f, 1f),
+            eyeBounds = SharpenEyeBounds.fromStereoLayout(stereoLayout),
+        )
+        if (videoEnhanceEnabled == enabled) return
+        videoEnhanceEnabled = enabled
+        val player = exoPlayer ?: return
+        val resumeUri = activeUriString
+        val wasActive = activeBackend == ActiveBackend.EXO_PLAYER &&
+            resumeUri != null &&
+            player.playbackState != Player.STATE_IDLE
+        val pos = if (wasActive) player.currentPosition.coerceAtLeast(0L) else 0L
+        val playWhenReady = player.playWhenReady
+
+        if (enabled) {
+            player.setVideoEffects(listOf(sharpenGlEffect))
+            if (wasActive && resumeUri != null) {
+                val item = MediaItem.Builder().setUri(Uri.parse(resumeUri)).build()
+                player.stop()
+                player.setMediaItem(item, pos)
+                player.prepare()
+                player.playWhenReady = playWhenReady
+            }
+        } else {
+            // Re-create ExoPlayer without calling setVideoEffects so MediaCodec returns to pure
+            // zero-copy passthrough (calling setVideoEffects(emptyList()) keeps VideoFrameProcessor active).
+            runCatching {
+                player.removeListener(playerListener)
+                player.setVideoSurface(null)
+                player.release()
+            }
+            exoPlayer = null
+            ensureInitialized()
+            if (wasActive && resumeUri != null) {
+                openMedia(resumeUri, startPositionMs = pos)
+                exoPlayer?.playWhenReady = playWhenReady
+            }
+        }
+    }
+
+    fun updateEnhanceStereoLayout(stereoLayout: StereoLayout) {
+        videoEnhanceParams = videoEnhanceParams.copy(
+            eyeBounds = SharpenEyeBounds.fromStereoLayout(stereoLayout),
+        )
     }
 
     fun getActiveStreamIfMatching(uri: String): RandomAccessMediaStream? =
@@ -323,6 +437,7 @@ class AstraPlayerEngine(
     fun openMedia(uriString: String, startPositionMs: Long = 0L, preferMvHevc: Boolean = false) {
         activeUriString = uriString
         cypressFallbackAttempted = false
+        spatialAudioBridge.updateMediaContext(channelCount = 2, titleOrUri = uriString)
         cancelScrubbingState()
         onEmbeddedCueText(null)
         if (preferMvHevc) {
@@ -753,9 +868,12 @@ class AstraPlayerEngine(
         surfaceRenderTexture = null
         activeMesh = null
         activeMaterial = null
+        activeVideoComponent = null
+        activeCypressComponent = null
         lastBoundEntity = null
         lastBoundSignature = null
         activeUriString = null
+        spatialAudioBridge.release()
         streamHolder.releaseAllAsync()
     }
 
@@ -1002,6 +1120,13 @@ class AstraPlayerEngine(
                 }
             }
 
+            val selectedAudio = audioList.firstOrNull { it.selected } ?: audioList.firstOrNull()
+            if (selectedAudio != null) {
+                spatialAudioBridge.updateMediaContext(
+                    channelCount = selectedAudio.channelCount.coerceAtLeast(1),
+                    titleOrUri = activeUriString.orEmpty(),
+                )
+            }
             onTracksUpdated(audioList, embeddedSubs)
             if (foundMvHevcTrack && activeBackend == ActiveBackend.EXO_PLAYER && !cypressFallbackAttempted) {
                 onMvHevcTrackDetected()

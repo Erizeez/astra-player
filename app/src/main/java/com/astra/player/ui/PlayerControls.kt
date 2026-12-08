@@ -54,10 +54,12 @@ import com.astra.player.model.SubtitleRenderConfig
 import com.astra.player.model.VideoProjection
 import com.astra.player.model.VrFormatSpec
 import com.astra.player.model.formatDurationMs
+import com.astra.player.player.AstraSpatialAudioMode
 import com.astra.player.player.AstraUiState
 import com.astra.player.player.HoldSpeedMode
 import com.astra.player.player.PlayerController
 import com.astra.player.subtitle.CharsetNormalizer
+import com.astra.player.vr.StageViewTransform
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -93,6 +95,7 @@ import kotlin.math.roundToInt
 enum class ActiveDrawer {
     NONE,
     VR_FORMAT,
+    ENHANCE,
     SUBTITLES,
     AUDIO,
 }
@@ -150,7 +153,7 @@ fun UnifiedPlayerControlCard(
 
     val cardModifier = if (applyViewGlassMaterial) {
         modifier
-            .width(860.dp)
+            .width(900.dp)
             .clip(RoundedCornerShape(28.dp))
             .backgroundMaterial(
                 enable = true,
@@ -162,7 +165,7 @@ fun UnifiedPlayerControlCard(
         // Inside Stage AttachmentPanel, frosted glass blur & corner radius are provided natively
         // by AttachmentPanelStyle(backgroundMaterial = Material.Regular, cornerRadius = 28.dp).
         modifier
-            .width(860.dp)
+            .width(900.dp)
             .padding(horizontal = 20.dp, vertical = 14.dp)
     }
 
@@ -307,6 +310,23 @@ fun UnifiedPlayerControlCard(
                     )
                 }
 
+                // 4-point sparkle star: optional video sharpening (default OFF) + progressive immersion slider
+                ToggleIconButton(
+                    checked = state.videoSharpenEnabled || activeDrawer == ActiveDrawer.ENHANCE,
+                    onCheckedChange = {
+                        onUserInteraction()
+                        onDrawerChange(if (activeDrawer == ActiveDrawer.ENHANCE) ActiveDrawer.NONE else ActiveDrawer.ENHANCE)
+                    },
+                    size = ToggleIconButtonDefaults.Regular,
+                    colors = AstraButtonStyles.toggleIconColors(),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_astra_sparkle),
+                        contentDescription = "画质锐化与环境沉浸度",
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
                 ToggleIconButton(
                     checked = activeDrawer == ActiveDrawer.SUBTITLES,
                     onCheckedChange = {
@@ -377,15 +397,13 @@ fun UnifiedPlayerControlCard(
                     )
                 }
 
-                // Default playback is always Immersive Stage; expose a single clear Passthrough toggle
-                // (unchecked = full dark immersive cinema/VR, checked = mixed passthrough).
+                // Seamless zero-flicker progressive passthrough toggle
                 ToggleButton(
                     checked = state.usePassthroughInStage,
                     onCheckedChange = { enablePassthrough ->
                         onUserInteraction()
                         onTogglePassthrough(enablePassthrough)
                     },
-                    enabled = !state.isStageSwitching,
                     size = ButtonDefaults.Regular,
                     colors = AstraButtonStyles.toggleButtonColors(),
                 ) { Text("透视") }
@@ -575,8 +593,9 @@ private fun InlineCompactDrawer(
             Text(
                 text = when (drawer) {
                     ActiveDrawer.VR_FORMAT -> "${state.vrDecision.spec.displayLabel} · ${state.vrDecision.source.label}"
+                    ActiveDrawer.ENHANCE -> "画质锐化与渐进沉浸度"
                     ActiveDrawer.SUBTITLES -> "字幕"
-                    ActiveDrawer.AUDIO -> "音轨与音量"
+                    ActiveDrawer.AUDIO -> "空间音频与音量"
                     ActiveDrawer.NONE -> ""
                 },
                 style = PicoTheme.typography.labelMedium,
@@ -644,6 +663,126 @@ private fun InlineCompactDrawer(
                         controller.applyManualVrFormat(next)
                     },
                 )
+                if (state.vrDecision.spec.stereoLayout.isStereo && !state.vrDecision.spec.force2D) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(32.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "3D 视差 ${"%.1f".format(state.stereoDisparity)}",
+                            style = PicoTheme.typography.labelSmall,
+                            color = PicoTheme.colorScheme.labelSecondary,
+                        )
+                        Slider(
+                            value = state.stereoDisparity,
+                            onValueChange = { onUserInteraction(); controller.setStereoDisparity(it) },
+                            valueRange = StageViewTransform.MIN_STEREO_DISPARITY..StageViewTransform.MAX_STEREO_DISPARITY,
+                            sliderSpec = SliderDefaults.Small,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (kotlin.math.abs(state.stereoDisparity) > 0.1f) {
+                            Button(
+                                onClick = { onUserInteraction(); controller.setStereoDisparity(0f) },
+                                size = ButtonDefaults.Small,
+                                colors = AstraButtonStyles.ghostButtonColors(),
+                            ) { Text("归零") }
+                        }
+                    }
+                }
+            }
+
+            ActiveDrawer.ENHANCE -> {
+                val isMvHevcActive = state.vrDecision.spec.stereoLayout == StereoLayout.MV_HEVC
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Switch(
+                        checked = state.videoSharpenEnabled && !isMvHevcActive,
+                        onCheckedChange = { enabled ->
+                            onUserInteraction()
+                            controller.setVideoEnhance(enabled = enabled)
+                        },
+                        enabled = !isMvHevcActive,
+                    )
+                    Text(
+                        text = if (isMvHevcActive) {
+                            "MV-HEVC 双目原生通道暂不叠加锐化"
+                        } else if (state.videoSharpenEnabled) {
+                            "自适应锐化已开启"
+                        } else {
+                            "自适应锐化（默认关闭）"
+                        },
+                        style = PicoTheme.typography.labelSmall,
+                        color = PicoTheme.colorScheme.labelPrimary,
+                    )
+                    if (state.videoSharpenEnabled && !isMvHevcActive) {
+                        Text(
+                            text = "强度 ${(state.videoSharpenStrength * 100).toInt()}%",
+                            style = PicoTheme.typography.labelSmall,
+                            color = PicoTheme.colorScheme.labelSecondary,
+                        )
+                        Slider(
+                            value = state.videoSharpenStrength,
+                            onValueChange = {
+                                onUserInteraction()
+                                controller.setVideoEnhance(enabled = true, strength = it)
+                            },
+                            valueRange = 0f..1f,
+                            sliderSpec = SliderDefaults.Small,
+                            modifier = Modifier.width(180.dp),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(34.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "沉浸度 ${(state.stageImmersionRatio * 100).toInt()}%",
+                        style = PicoTheme.typography.labelSmall,
+                        color = PicoTheme.colorScheme.labelSecondary,
+                    )
+                    Slider(
+                        value = state.stageImmersionRatio,
+                        onValueChange = {
+                            onUserInteraction()
+                            controller.setStageImmersionRatio(it)
+                        },
+                        valueRange = 0f..1f,
+                        sliderSpec = SliderDefaults.Small,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ToggleableChip(
+                        label = { Text("全透视") },
+                        isToggleOn = state.stageImmersionRatio <= 0.05f,
+                        onClick = { onUserInteraction(); controller.setStageImmersionRatio(0f) },
+                    )
+                    ToggleableChip(
+                        label = { Text("影院微光") },
+                        isToggleOn = state.stageImmersionRatio in 0.20f..0.45f,
+                        onClick = { onUserInteraction(); controller.setStageImmersionRatio(0.30f) },
+                    )
+                    ToggleableChip(
+                        label = { Text("纯黑沉浸") },
+                        isToggleOn = state.stageImmersionRatio >= 0.995f,
+                        onClick = { onUserInteraction(); controller.setStageImmersionRatio(1.0f) },
+                    )
+                }
+                if (state.vrDecision.spec.projection.isImmersive) {
+                    Text(
+                        text = if (state.vrDecision.spec.projection == VideoProjection.EQUIRECT_360) {
+                            "当前为 360° 全景画面，会遮挡四周环境；若需在房间中观看，请切至「巨幕」模式再开启透视"
+                        } else {
+                            "当前为 180°/鱼眼画面：前方为视频穹顶，开启「透视」后仅背后区域会透出真实房间"
+                        },
+                        style = PicoTheme.typography.labelSmall,
+                        color = PicoTheme.colorScheme.labelSecondary,
+                    )
+                }
             }
 
             ActiveDrawer.SUBTITLES -> {
@@ -765,6 +904,37 @@ private fun InlineCompactDrawer(
                             )
                         }
                     }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_astra_spatial_audio),
+                        contentDescription = "空间音频",
+                        modifier = Modifier.size(16.dp),
+                        tint = PicoTheme.colorScheme.labelSecondary,
+                    )
+                    AstraSpatialAudioMode.entries.forEach { mode ->
+                        ToggleableChip(
+                            label = { Text(mode.label, maxLines = 1) },
+                            isToggleOn = state.spatialAudioMode == mode,
+                            onClick = {
+                                onUserInteraction()
+                                controller.setSpatialAudioMode(mode)
+                            },
+                        )
+                    }
+                }
+                state.spatialAudioFallbackHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = PicoTheme.typography.labelSmall,
+                        color = PicoTheme.colorScheme.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 

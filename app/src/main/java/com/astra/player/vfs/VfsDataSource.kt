@@ -1,10 +1,12 @@
 package com.astra.player.vfs
 
+import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.ContentDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.FileDataSource
@@ -23,11 +25,12 @@ import kotlin.math.min
 class VfsDataSource(
     private val vfsRegistry: VfsRegistry,
     private val streamHolder: SharedStreamHolder,
+    private val context: Context? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     private var currentUri: Uri? = null
     private var currentStream: RandomAccessMediaStream? = null
-    private var localDelegate: FileDataSource? = null
+    private var platformDelegate: DataSource? = null
     private var readPosition: Long = 0L
     private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
     private var opened: Boolean = false
@@ -35,9 +38,13 @@ class VfsDataSource(
     @Throws(IOException::class)
     override fun open(dataSpec: DataSpec): Long {
         val uri = dataSpec.uri
-        if (uri.scheme.equals("file", ignoreCase = true)) {
-            val delegate = FileDataSource()
-            localDelegate = delegate
+        val delegate: DataSource? = when {
+            uri.scheme.equals("file", ignoreCase = true) -> FileDataSource()
+            uri.scheme.equals("content", ignoreCase = true) && context != null -> ContentDataSource(context)
+            else -> null
+        }
+        if (delegate != null) {
+            platformDelegate = delegate
             currentUri = uri
             return delegate.open(dataSpec)
         }
@@ -67,7 +74,7 @@ class VfsDataSource(
 
     @Throws(IOException::class)
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        localDelegate?.let { return it.read(buffer, offset, length) }
+        platformDelegate?.let { return it.read(buffer, offset, length) }
         if (length == 0) return 0
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
         val stream = currentStream ?: return C.RESULT_END_OF_INPUT
@@ -91,12 +98,12 @@ class VfsDataSource(
         return read
     }
 
-    override fun getUri(): Uri? = localDelegate?.uri ?: currentUri
+    override fun getUri(): Uri? = platformDelegate?.uri ?: currentUri
 
     override fun close() {
-        localDelegate?.let {
+        platformDelegate?.let {
             runCatching { it.close() }
-            localDelegate = null
+            platformDelegate = null
             currentUri = null
             return
         }
@@ -111,8 +118,9 @@ class VfsDataSource(
     class Factory(
         private val vfsRegistry: VfsRegistry,
         private val streamHolder: SharedStreamHolder,
+        private val context: Context? = null,
     ) : DataSource.Factory {
-        override fun createDataSource(): DataSource = VfsDataSource(vfsRegistry, streamHolder)
+        override fun createDataSource(): DataSource = VfsDataSource(vfsRegistry, streamHolder, context)
     }
 }
 
