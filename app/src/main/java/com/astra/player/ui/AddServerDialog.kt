@@ -2,13 +2,10 @@ package com.astra.player.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -29,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
@@ -40,6 +36,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.astra.player.R
 import com.astra.player.model.NasServerConfig
 import com.astra.player.model.SourceProtocol
@@ -62,10 +59,8 @@ import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.containerCornerRadius
 import com.pico.spatial.ui.design.itemContentPadding
 import com.pico.spatial.ui.design.textStyle
+import com.pico.spatial.ui.design.windows.BasicSheet
 import com.pico.spatial.ui.design.windows.Sheet
-import com.pico.spatial.ui.foundation.material.backgroundMaterial
-import com.pico.spatial.ui.platform.Material
-import com.pico.spatial.ui.platform.MaterialHighlight
 
 @Composable
 fun AddServerOverlay(
@@ -149,34 +144,16 @@ fun AddServerOverlay(
         }
     }
 
-    // Custom spatial overlay instead of Sheet(...) because SheetDefaults.getMaxWidth() caps width to ~560dp
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.48f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
+    // Use BasicSheet (native Material.Thick spatial window) with usePlatformDefaultWidth = false so
+    // it preserves native frosted-glass visuals without SheetDefaults.getFixedWidth() narrow cap.
+    BasicSheet(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Column(
             modifier = Modifier
-                .width(if (showLanDiscoveryColumn) 1040.dp else 580.dp)
+                .width(if (showLanDiscoveryColumn) 980.dp else 560.dp)
                 .heightIn(max = 640.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .backgroundMaterial(
-                    enable = true,
-                    style = Material.Regular,
-                    highlight = MaterialHighlight.Automatic,
-                )
-                .background(PicoTheme.colorScheme.fillPrimary.copy(alpha = 0.88f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                )
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -232,7 +209,7 @@ fun AddServerOverlay(
                         modifier = Modifier
                             .weight(1.05f)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(PicoTheme.colorScheme.fillTertiary.copy(alpha = 0.45f))
+                            .background(PicoTheme.colorScheme.fillTertiary.copy(alpha = 0.28f))
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
