@@ -84,6 +84,16 @@ data class LoadedPreviewStrip(
     }
 }
 
+data class LoadedHdCover(
+    val mediaKey: String,
+    val bitmap: Bitmap,
+    val durationMs: Long,
+    val coverSlot: Int,
+    val topLeftLuma: Float = -1f,
+    val bottomRightLuma: Float = -1f,
+    val revision: Int = 1,
+)
+
 /**
  * High-concurrency (configurable 1–20, default 10), directory-grouped two-phase 20-frame sprite
  * strip generator.
@@ -118,8 +128,14 @@ class VideoPreviewManager(
     // Bounded in-memory cache (max 32 strips * ~810 KB RGB_565 ≈ 25 MB max)
     private val memoryCache = LruCache<String, LoadedPreviewStrip>(MAX_MEMORY_STRIPS)
 
+    // Bounded in-memory HD cover cache (max 64 * ~295 KB RGB_565 ≈ 19 MB max)
+    private val hdMemoryCache = LruCache<String, LoadedHdCover>(MAX_MEMORY_HD_COVERS)
+
     private val _stripsFlow = MutableStateFlow<Map<String, LoadedPreviewStrip>>(emptyMap())
     val stripsFlow: StateFlow<Map<String, LoadedPreviewStrip>> = _stripsFlow.asStateFlow()
+
+    private val _hdCoversFlow = MutableStateFlow<Map<String, LoadedHdCover>>(emptyMap())
+    val hdCoversFlow: StateFlow<Map<String, LoadedHdCover>> = _hdCoversFlow.asStateFlow()
 
     private val _queueSummaryFlow = MutableStateFlow(PreviewQueueSummary())
     val queueSummaryFlow: StateFlow<PreviewQueueSummary> = _queueSummaryFlow.asStateFlow()
@@ -267,21 +283,30 @@ class VideoPreviewManager(
         // appear in milliseconds without inflating the extraction queue or re-decoding anything.
         val toHydrate = ArrayList<Triple<VirtualFile, String, StereoLayout>>()
         val toExtract = ArrayList<Triple<VirtualFile, String, StereoLayout>>()
+        val toHydrateHdOnly = ArrayList<String>()
         for (item in videos) {
             val (_, key, _) = item
+            val hasHdMem = isHdCoverReadyInMemory(key)
             val memStrip = synchronized(memoryCache) { memoryCache.get(key) }
-            val inMemorySatisfied = if (coverOnly) {
-                isCoverSatisfiedInMemory(memStrip)
-            } else {
-                memStrip?.isComplete == true
+            if (coverOnly) {
+                if (hasHdMem) continue
+                val hasHdDisk = startupAuditLatch.count == 0L && cacheStore.hasHdCoverCached(key)
+                if (hasHdDisk) {
+                    toHydrate.add(item)
+                } else {
+                    toExtract.add(item)
+                }
+                continue
             }
-            if (inMemorySatisfied) continue
 
-            val diskSatisfied = startupAuditLatch.count == 0L && if (coverOnly) {
-                cacheStore.hasCoverCached(key)
-            } else {
-                cacheStore.hasCompleteCached(key)
+            // Multi-frame library preview enabled: hydrate/extract 20-frame strip AND ensure HD cover ready
+            val stripSatisfiedMem = memStrip?.isComplete == true && !memStrip.spriteBitmap.isRecycled
+            if (!hasHdMem && startupAuditLatch.count == 0L && cacheStore.hasHdCoverCached(key)) {
+                toHydrateHdOnly.add(key)
             }
+            if (stripSatisfiedMem) continue
+
+            val diskSatisfied = startupAuditLatch.count == 0L && cacheStore.hasCompleteCached(key)
             if (diskSatisfied) {
                 toHydrate.add(item)
             } else {
@@ -289,28 +314,46 @@ class VideoPreviewManager(
             }
         }
 
-        if (toHydrate.isNotEmpty()) {
+        if (toHydrateHdOnly.isNotEmpty() || toHydrate.isNotEmpty()) {
             diskHydratePool.submit {
                 runCatching { startupAuditLatch.await() }
+                for (key in toHydrateHdOnly) {
+                    if (shutdownFlag.get()) break
+                    if (!isHdCoverReadyInMemory(key)) {
+                        tryLoadHdCoverFromDisk(key)?.let { publishHdCover(it) }
+                    }
+                }
                 for ((vf, key, stereo) in toHydrate) {
                     if (shutdownFlag.get()) break
-                    val loaded = synchronized(keyLock(key)) { tryLoadFromDiskCache(key) }
-                    val satisfied = if (coverOnly) isCoverSatisfiedInMemory(loaded) else loaded?.isComplete == true
-                    if (loaded != null && satisfied) {
-                        publishStrip(loaded)
-                    } else {
-                        synchronized(queueLock) {
-                            scheduler.enqueueDirectory(
-                                dirUri = dirUri,
-                                dirTitle = dirTitle,
-                                videos = listOf(Triple(vf, key, stereo)),
-                                alreadyComplete = { k -> isKeySatisfiedInMemory(k, coverOnly) },
-                                hasPartialMemory = { k -> hasAnyPartialProgress(k) },
-                                coverOnly = coverOnly,
-                            )
-                            publishQueueSummaryLocked()
-                            queueLock.notifyAll()
+                    if (coverOnly) {
+                        val loadedHd = synchronized(keyLock(key)) { tryLoadHdCoverFromDisk(key) }
+                        if (loadedHd != null) {
+                            publishHdCover(loadedHd)
+                            continue
                         }
+                    } else {
+                        val loaded = synchronized(keyLock(key)) {
+                            if (!isHdCoverReadyInMemory(key)) {
+                                tryLoadHdCoverFromDisk(key)?.let { publishHdCover(it) }
+                            }
+                            tryLoadFromDiskCache(key)
+                        }
+                        if (loaded != null && loaded.isComplete) {
+                            publishStrip(loaded)
+                            continue
+                        }
+                    }
+                    synchronized(queueLock) {
+                        scheduler.enqueueDirectory(
+                            dirUri = dirUri,
+                            dirTitle = dirTitle,
+                            videos = listOf(Triple(vf, key, stereo)),
+                            alreadyComplete = { k -> isKeySatisfiedInMemory(k, coverOnly) },
+                            hasPartialMemory = { k -> hasAnyPartialProgress(k) },
+                            coverOnly = coverOnly,
+                        )
+                        publishQueueSummaryLocked()
+                        queueLock.notifyAll()
                     }
                 }
             }
@@ -333,19 +376,15 @@ class VideoPreviewManager(
         }
     }
 
-    private fun isCoverSatisfiedInMemory(strip: LoadedPreviewStrip?): Boolean {
-        if (strip == null || strip.spriteBitmap.isRecycled || strip.populatedMask == 0L) return false
-        if (!skipBlackCoverFrames.get()) return true
-        val hasNonBlack = (strip.populatedMask and strip.blackFrameMask.inv()) != 0L
-        if (hasNonBlack) return true
-        val probeMask = PreviewStripLayout.coverProbeSlotIndices(strip.frameCount)
-            .fold(0L) { acc, slot -> acc or (1L shl slot) }
-        return (strip.populatedMask and probeMask) == probeMask
+    private fun isHdCoverReadyInMemory(mediaKey: String): Boolean {
+        val cover = synchronized(hdMemoryCache) { hdMemoryCache.get(mediaKey) } ?: return false
+        return !cover.bitmap.isRecycled
     }
 
     private fun isKeySatisfiedInMemory(mediaKey: String, coverOnly: Boolean): Boolean {
+        if (coverOnly) return isHdCoverReadyInMemory(mediaKey)
         val strip = synchronized(memoryCache) { memoryCache.get(mediaKey) } ?: return false
-        return if (coverOnly) isCoverSatisfiedInMemory(strip) else strip.isComplete
+        return strip.isComplete && !strip.spriteBitmap.isRecycled
     }
 
     private fun hasAnyPartialProgress(mediaKey: String): Boolean {
@@ -426,8 +465,12 @@ class VideoPreviewManager(
         synchronized(memoryCache) {
             memoryCache.evictAll()
         }
+        synchronized(hdMemoryCache) {
+            hdMemoryCache.evictAll()
+        }
         cacheStore.clearAll()
         _stripsFlow.value = emptyMap()
+        _hdCoversFlow.value = emptyMap()
         _cacheStatsFlow.value = 0L
     }
 
@@ -530,31 +573,28 @@ class VideoPreviewManager(
      *   and requeue cleanly so zero computed frames are ever wasted.
      */
     private fun processTaskLocked(task: PreviewTask): TaskOutcome {
-        // 1. Check in-memory cache first; if evicted or absent, hydrate from validated disk cache
+        if (task.phase == PreviewJobPhase.COVER_ONLY) {
+            return processHdCoverOnlyTaskLocked(task)
+        }
+
+        // Ensure standalone HD cover is hydrated into memory when present on disk
+        if (!isHdCoverReadyInMemory(task.mediaKey)) {
+            tryLoadHdCoverFromDisk(task.mediaKey)?.let { publishHdCover(it) }
+        }
+
+        // 1. Check in-memory strip cache first; if evicted or absent, hydrate from validated disk cache
         var existing = synchronized(memoryCache) { memoryCache.get(task.mediaKey) }
         if (existing == null || existing.spriteBitmap.isRecycled) {
             val fromDisk = tryLoadFromDiskCache(task.mediaKey)
             if (fromDisk != null) {
                 publishStrip(fromDisk)
-                val alreadySatisfied = if (task.phase == PreviewJobPhase.COVER_ONLY) {
-                    isCoverSatisfiedInMemory(fromDisk)
-                } else {
-                    fromDisk.isComplete
-                }
-                if (alreadySatisfied) {
+                if (fromDisk.isComplete) {
                     return TaskOutcome(completedFullStrip = true, schedulePhase2 = false)
                 }
                 existing = fromDisk
             }
-        } else {
-            val alreadySatisfied = if (task.phase == PreviewJobPhase.COVER_ONLY) {
-                isCoverSatisfiedInMemory(existing)
-            } else {
-                existing.isComplete
-            }
-            if (alreadySatisfied) {
-                return TaskOutcome(completedFullStrip = true, schedulePhase2 = false)
-            }
+        } else if (existing.isComplete) {
+            return TaskOutcome(completedFullStrip = true, schedulePhase2 = false)
         }
 
         val retriever = MediaMetadataRetriever()
@@ -609,6 +649,11 @@ class VideoPreviewManager(
             val stereo = task.stereoHint
             val reqW = if (stereo == StereoLayout.SBS_LR || stereo == StereoLayout.SBS_RL) tileW * 2 else tileW
             val reqH = if (stereo == StereoLayout.TB_LR || stereo == StereoLayout.TB_RL) tileH * 2 else tileH
+            val hdW = PreviewStripLayout.HD_COVER_WIDTH_PX
+            val hdH = PreviewStripLayout.HD_COVER_HEIGHT_PX
+            val reqHdW = if (stereo == StereoLayout.SBS_LR || stereo == StereoLayout.SBS_RL) hdW * 2 else hdW
+            val reqHdH = if (stereo == StereoLayout.TB_LR || stereo == StereoLayout.TB_RL) hdH * 2 else hdH
+            var hdCoverSaved = isHdCoverReadyInMemory(task.mediaKey) || cacheStore.hasHdCoverCached(task.mediaKey)
 
             var populatedMask = (reusableExisting?.populatedMask ?: 0L) and fullMask
             var blackFrameMask = (reusableExisting?.blackFrameMask ?: 0L) and populatedMask
@@ -655,13 +700,47 @@ class VideoPreviewManager(
                     continue
                 }
 
-                val frame = extractKeyframeWithRetry(retriever, timestampsUs[slot], reqW, reqH) ?: continue
+                val wantHdForThisSlot = !hdCoverSaved && (
+                    task.phase == PreviewJobPhase.PHASE1_FAST ||
+                        task.phase == PreviewJobPhase.PRIORITY_FULL ||
+                        slot == preferredCoverSlot
+                )
+                val frame = extractKeyframeWithRetry(
+                    retriever,
+                    timestampsUs[slot],
+                    if (wantHdForThisSlot) reqHdW else reqW,
+                    if (wantHdForThisSlot) reqHdH else reqH,
+                ) ?: continue
+                var pendingHdBmp: Bitmap? = null
                 try {
+                    if (wantHdForThisSlot) {
+                        val candidateHd = createSingleEyeCoverBitmap(frame, stereo, hdW, hdH, paint)
+                        val candidateStats = BlackFrameDetector.analyzeBitmapTile(candidateHd, 0, hdW, hdH)
+                        if (!skipBlack || !candidateStats.isBlack || slot == slotsToExtract.last()) {
+                            pendingHdBmp = candidateHd
+                        } else {
+                            candidateHd.recycle()
+                        }
+                    }
                     synchronized(sprite) {
-                        drawSingleEyeTile(canvas, frame, stereo, slot, tileW, tileH, paint)
+                        val src = pendingHdBmp ?: frame
+                        val srcStereo = if (pendingHdBmp != null) StereoLayout.MONO else stereo
+                        drawSingleEyeTile(canvas, src, srcStereo, slot, tileW, tileH, paint)
                     }
                 } finally {
                     frame.recycle()
+                }
+
+                if (pendingHdBmp != null) {
+                    val corners = sampleBitmapCornerLumas(pendingHdBmp)
+                    persistAndPublishHdCover(
+                        mediaKey = task.mediaKey,
+                        coverBitmap = pendingHdBmp,
+                        durationMs = durationMs,
+                        coverSlot = slot,
+                        corners = corners,
+                    )
+                    hdCoverSaved = true
                 }
 
                 val lumaStats = synchronized(sprite) {
@@ -776,6 +855,236 @@ class VideoPreviewManager(
         } finally {
             runCatching { retriever.release() }
             runCatching { vfsDataSource?.close() }
+        }
+    }
+
+    private fun processHdCoverOnlyTaskLocked(task: PreviewTask): TaskOutcome {
+        val memHit = synchronized(hdMemoryCache) { hdMemoryCache.get(task.mediaKey) }
+        if (memHit != null && !memHit.bitmap.isRecycled) {
+            publishHdCover(memHit)
+            return TaskOutcome(completedFullStrip = true, schedulePhase2 = false)
+        }
+        tryLoadHdCoverFromDisk(task.mediaKey)?.let {
+            publishHdCover(it)
+            return TaskOutcome(completedFullStrip = true, schedulePhase2 = false)
+        }
+
+        val retriever = MediaMetadataRetriever()
+        var vfsDataSource: VfsMediaDataSource? = null
+        try {
+            if (task.file.protocol == SourceProtocol.LOCAL && task.file.uri.startsWith("file://", ignoreCase = true)) {
+                val path = Uri.parse(task.file.uri).path ?: return TaskOutcome(true, false)
+                if (!File(path).isFile) return TaskOutcome(true, false)
+                retriever.setDataSource(path)
+            } else {
+                val stream = vfsRegistry.openRandomAccessLightweight(task.file.uri)
+                val ds = VfsMediaDataSource(stream)
+                vfsDataSource = ds
+                retriever.setDataSource(ds)
+                ds.enterKeyframeScrubMode()
+            }
+
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?: return TaskOutcome(true, false)
+
+            val timestampsUs = PreviewStripLayout.computeExtractTimestampsUs(
+                durationMs = durationMs,
+                targetCount = PreviewStripLayout.DEFAULT_FRAME_COUNT,
+            )
+            if (timestampsUs.isEmpty()) return TaskOutcome(true, false)
+
+            val hdW = PreviewStripLayout.HD_COVER_WIDTH_PX
+            val hdH = PreviewStripLayout.HD_COVER_HEIGHT_PX
+            val stereo = task.stereoHint
+            val reqHdW = if (stereo == StereoLayout.SBS_LR || stereo == StereoLayout.SBS_RL) hdW * 2 else hdW
+            val reqHdH = if (stereo == StereoLayout.TB_LR || stereo == StereoLayout.TB_RL) hdH * 2 else hdH
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val skipBlack = skipBlackCoverFrames.get()
+            val probeSlots = PreviewStripLayout.coverProbeSlotIndices(timestampsUs.size)
+
+            var bestBmp: Bitmap? = null
+            var bestLuma = -1f
+            var bestSlot = probeSlots.firstOrNull() ?: 0
+            var interruptedPolitely = false
+
+            for (slot in probeSlots) {
+                val cancelled = shutdownFlag.get() || isTaskCancelled(task)
+                val yieldForPlayback = playingVideo.get()
+                val pausedTemporarily = pausedForScrubbing.get() || pausedForOpening.get() || yieldForPlayback
+                if (cancelled || pausedTemporarily) {
+                    interruptedPolitely = !cancelled && pausedTemporarily
+                    break
+                }
+                val frame = extractKeyframeWithRetry(retriever, timestampsUs[slot], reqHdW, reqHdH) ?: continue
+                val candidate = try {
+                    createSingleEyeCoverBitmap(frame, stereo, hdW, hdH, paint)
+                } finally {
+                    frame.recycle()
+                }
+                val stats = BlackFrameDetector.analyzeBitmapTile(candidate, 0, hdW, hdH)
+                if (!skipBlack || !stats.isBlack) {
+                    bestBmp?.recycle()
+                    bestBmp = candidate
+                    bestSlot = slot
+                    bestLuma = stats.meanLuma
+                    break
+                }
+                if (bestBmp == null || stats.meanLuma > bestLuma) {
+                    bestBmp?.recycle()
+                    bestBmp = candidate
+                    bestSlot = slot
+                    bestLuma = stats.meanLuma
+                } else {
+                    candidate.recycle()
+                }
+            }
+
+            val chosen = bestBmp
+            if (chosen != null) {
+                val corners = sampleBitmapCornerLumas(chosen)
+                persistAndPublishHdCover(
+                    mediaKey = task.mediaKey,
+                    coverBitmap = chosen,
+                    durationMs = durationMs,
+                    coverSlot = bestSlot,
+                    corners = corners,
+                )
+                return TaskOutcome(
+                    completedFullStrip = true,
+                    schedulePhase2 = false,
+                )
+            }
+            if (interruptedPolitely) {
+                return TaskOutcome(
+                    completedFullStrip = false,
+                    schedulePhase2 = false,
+                    requeueInterrupted = true,
+                )
+            }
+            return TaskOutcome(completedFullStrip = true, schedulePhase2 = false)
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { vfsDataSource?.close() }
+        }
+    }
+
+    private fun createSingleEyeCoverBitmap(
+        frame: Bitmap,
+        stereo: StereoLayout,
+        targetW: Int,
+        targetH: Int,
+        paint: Paint,
+    ): Bitmap {
+        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
+        val c = Canvas(out)
+        c.drawColor(0xFF14161A.toInt())
+        drawSingleEyeTile(c, frame, stereo, slot = 0, tileW = targetW, tileHeight = targetH, paint = paint)
+        return out
+    }
+
+    private fun sampleBitmapCornerLumas(bmp: Bitmap): CoverCornerLuma {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0 || bmp.isRecycled) return CoverCornerLuma()
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        return CoverBadgeContrast.sampleCornerLumas(pixels, w, h)
+    }
+
+    private fun persistAndPublishHdCover(
+        mediaKey: String,
+        coverBitmap: Bitmap,
+        durationMs: Long,
+        coverSlot: Int,
+        corners: CoverCornerLuma,
+    ) {
+        val prevRev = synchronized(hdMemoryCache) { hdMemoryCache.get(mediaKey)?.revision ?: 0 }
+        publishHdCover(
+            LoadedHdCover(
+                mediaKey = mediaKey,
+                bitmap = coverBitmap,
+                durationMs = durationMs,
+                coverSlot = coverSlot,
+                topLeftLuma = corners.topLeftLuma,
+                bottomRightLuma = corners.bottomRightLuma,
+                revision = prevRev + 1,
+            )
+        )
+        if (!cacheStore.isDiskCacheEnabled()) return
+        val baos = ByteArrayOutputStream(32 * 1024)
+        val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+        val compressed = synchronized(coverBitmap) { coverBitmap.compress(fmt, WEBP_HD_QUALITY, baos) }
+        if (compressed) {
+            cacheStore.putHdCover(
+                mediaKey = mediaKey,
+                webpBytes = baos.toByteArray(),
+                durationMs = durationMs,
+                coverSlot = coverSlot,
+                topLeftLuma = corners.topLeftLuma,
+                bottomRightLuma = corners.bottomRightLuma,
+            )
+            _cacheStatsFlow.value = cacheStore.getTotalDiskBytes()
+        }
+    }
+
+    private fun tryLoadHdCoverFromDisk(mediaKey: String): LoadedHdCover? {
+        val hit = cacheStore.readHdCover(mediaKey)
+        if (hit == null) {
+            _cacheStatsFlow.value = cacheStore.getTotalDiskBytes()
+            return null
+        }
+        val (rec, webpBytes) = hit
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bmp = runCatching {
+            BitmapFactory.decodeByteArray(webpBytes, 0, webpBytes.size, opts)
+        }.getOrNull()
+        if (bmp == null || bmp.isRecycled ||
+            bmp.width != PreviewStripLayout.HD_COVER_WIDTH_PX ||
+            bmp.height != PreviewStripLayout.HD_COVER_HEIGHT_PX
+        ) {
+            runCatching { bmp?.recycle() }
+            cacheStore.remove(PreviewStripLayout.hdCoverCacheKey(mediaKey))
+            _cacheStatsFlow.value = cacheStore.getTotalDiskBytes()
+            return null
+        }
+        val corners = if (rec.topLeftLuma >= 0f && rec.bottomRightLuma >= 0f) {
+            CoverCornerLuma(rec.topLeftLuma, rec.bottomRightLuma)
+        } else {
+            sampleBitmapCornerLumas(bmp)
+        }
+        return LoadedHdCover(
+            mediaKey = mediaKey,
+            bitmap = bmp,
+            durationMs = rec.durationMs,
+            coverSlot = rec.coverSlot.coerceAtLeast(0),
+            topLeftLuma = corners.topLeftLuma,
+            bottomRightLuma = corners.bottomRightLuma,
+            revision = 1,
+        )
+    }
+
+    private fun publishHdCover(cover: LoadedHdCover) {
+        synchronized(hdMemoryCache) {
+            hdMemoryCache.put(cover.mediaKey, cover)
+        }
+        _hdCoversFlow.update { current ->
+            val next = LinkedHashMap<String, LoadedHdCover>(current.size + 1)
+            next.putAll(current)
+            next[cover.mediaKey] = cover
+            if (next.size > MAX_MEMORY_HD_COVERS) {
+                val eldestKey = next.keys.firstOrNull { it != cover.mediaKey && it != priorityMediaKey }
+                if (eldestKey != null) next.remove(eldestKey)
+            }
+            next
         }
     }
 
@@ -978,6 +1287,8 @@ class VideoPreviewManager(
         private const val TAG = "VideoPreviewManager"
         private const val MIN_DIRECTORY_QUEUE_DEPTH = 30
         private const val MAX_MEMORY_STRIPS = 32
+        private const val MAX_MEMORY_HD_COVERS = 64
         private const val WEBP_QUALITY = 70
+        private const val WEBP_HD_QUALITY = 88
     }
 }

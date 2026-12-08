@@ -28,6 +28,7 @@ import com.astra.player.model.VirtualFile
 import com.astra.player.model.VrFormatDecision
 import com.astra.player.model.VrFormatSpec
 import com.astra.player.platform.StoragePermissions
+import com.astra.player.preview.LoadedHdCover
 import com.astra.player.preview.LoadedPreviewStrip
 import com.astra.player.preview.PreviewCacheStore
 import com.astra.player.preview.PreviewQueueSummary
@@ -309,6 +310,9 @@ class PlayerController(context: Context) {
 
     val previewStripsFlow: StateFlow<Map<String, LoadedPreviewStrip>>
         get() = previewManager.stripsFlow
+
+    val hdCoversFlow: StateFlow<Map<String, LoadedHdCover>>
+        get() = previewManager.hdCoversFlow
 
     val previewQueueSummaryFlow: StateFlow<PreviewQueueSummary>
         get() = previewManager.queueSummaryFlow
@@ -623,7 +627,7 @@ class PlayerController(context: Context) {
             }
             return
         }
-        loadDirectoryInternal(latest.rootUri(), latest.name, recordMode = HistoryRecordMode.RESET)
+        loadDirectoryInternal(latest.rootUri(), latest.name, recordMode = HistoryRecordMode.Reset)
     }
 
     fun selectRecent() {
@@ -674,27 +678,11 @@ class PlayerController(context: Context) {
     fun selectCredentials() = selectSettings()
 
     fun jumpToQueuedDirectory(dirUri: String, dirTitle: String) {
-        val protocol = VfsRegistry.detectProtocol(dirUri)
-        if (protocol == SourceProtocol.LOCAL) {
-            _uiState.update {
-                it.copy(
-                    activeDestination = SidebarDestination.LOCAL,
-                    selectedServerId = null,
-                    browserError = null,
-                )
-            }
-            browseDirectory(dirUri, dirTitle, resetHistory = true)
-            return
-        }
-        val srv = findServerForUri(dirUri)
-        _uiState.update {
-            it.copy(
-                activeDestination = SidebarDestination.SERVER,
-                selectedServerId = srv?.id,
-                browserError = null,
-            )
-        }
-        browseDirectory(dirUri, dirTitle, resetHistory = true)
+        openDirectoryTarget(
+            uri = dirUri,
+            name = dirTitle,
+            protocol = VfsRegistry.detectProtocol(dirUri),
+        )
     }
 
     fun openFavoriteDirectory(fav: FavoriteDirItem) {
@@ -706,7 +694,14 @@ class PlayerController(context: Context) {
     }
 
     private fun openDirectoryTarget(uri: String, name: String, protocol: SourceProtocol) {
+        val localRoots = localProvider.defaultRootPaths()
         if (protocol == SourceProtocol.LOCAL) {
+            val chain = DirectoryAncestorBuilder.buildChain(
+                targetUri = uri,
+                targetTitle = name,
+                protocol = SourceProtocol.LOCAL,
+                localRoots = localRoots,
+            )
             _uiState.update {
                 it.copy(
                     activeDestination = SidebarDestination.LOCAL,
@@ -714,10 +709,21 @@ class PlayerController(context: Context) {
                     browserError = null,
                 )
             }
-            browseDirectory(uri, name, resetHistory = true)
+            loadDirectoryInternal(
+                uri = uri,
+                title = name,
+                recordMode = HistoryRecordMode.Seed(chain),
+            )
             return
         }
         val srv = findServerForUri(uri)
+        val chain = DirectoryAncestorBuilder.buildChain(
+            targetUri = uri,
+            targetTitle = name,
+            protocol = protocol,
+            localRoots = localRoots,
+            server = srv,
+        )
         _uiState.update {
             it.copy(
                 activeDestination = SidebarDestination.SERVER,
@@ -738,14 +744,18 @@ class PlayerController(context: Context) {
             }
             return
         }
-        browseDirectory(uri, name, resetHistory = true)
+        loadDirectoryInternal(
+            uri = uri,
+            title = name,
+            recordMode = HistoryRecordMode.Seed(chain),
+        )
     }
 
     fun browseDirectory(uri: String, title: String, resetHistory: Boolean = false) {
         loadDirectoryInternal(
             uri = uri,
             title = title,
-            recordMode = if (resetHistory) HistoryRecordMode.RESET else HistoryRecordMode.PUSH,
+            recordMode = if (resetHistory) HistoryRecordMode.Reset else HistoryRecordMode.Push,
         )
     }
 
@@ -755,7 +765,7 @@ class PlayerController(context: Context) {
         val nextHistory = prevHistory.back()
         val target = nextHistory.current ?: return
         _uiState.update { it.copy(navHistory = nextHistory) }
-        loadDirectoryInternal(target.uri, target.title, recordMode = HistoryRecordMode.KEEP)
+        loadDirectoryInternal(target.uri, target.title, recordMode = HistoryRecordMode.Keep)
     }
 
     fun navigateForward() {
@@ -764,7 +774,7 @@ class PlayerController(context: Context) {
         val nextHistory = prevHistory.forward()
         val target = nextHistory.current ?: return
         _uiState.update { it.copy(navHistory = nextHistory) }
-        loadDirectoryInternal(target.uri, target.title, recordMode = HistoryRecordMode.KEEP)
+        loadDirectoryInternal(target.uri, target.title, recordMode = HistoryRecordMode.Keep)
     }
 
     fun refreshCurrentDirectory() {
@@ -773,10 +783,15 @@ class PlayerController(context: Context) {
             state.selectedServer?.let { selectServerSource(it.id) }
             return
         }
-        loadDirectoryInternal(uri, state.currentDirTitle, recordMode = HistoryRecordMode.KEEP)
+        loadDirectoryInternal(uri, state.currentDirTitle, recordMode = HistoryRecordMode.Keep)
     }
 
-    private enum class HistoryRecordMode { RESET, PUSH, KEEP }
+    private sealed interface HistoryRecordMode {
+        data object Reset : HistoryRecordMode
+        data object Push : HistoryRecordMode
+        data object Keep : HistoryRecordMode
+        data class Seed(val chain: List<DirectoryNavEntry>) : HistoryRecordMode
+    }
 
     private fun loadDirectoryInternal(uri: String, title: String, recordMode: HistoryRecordMode) {
         browseJob?.cancel()
@@ -785,9 +800,10 @@ class PlayerController(context: Context) {
         browseJob = scope.launch {
             _uiState.update { state ->
                 val updatedHistory = when (recordMode) {
-                    HistoryRecordMode.RESET -> state.navHistory.reset(title, uri)
-                    HistoryRecordMode.PUSH -> state.navHistory.push(title, uri)
-                    HistoryRecordMode.KEEP -> state.navHistory
+                    HistoryRecordMode.Reset -> state.navHistory.reset(title, uri)
+                    HistoryRecordMode.Push -> state.navHistory.push(title, uri)
+                    HistoryRecordMode.Keep -> state.navHistory
+                    is HistoryRecordMode.Seed -> state.navHistory.seed(recordMode.chain)
                 }
                 state.copy(
                     currentDirUri = uri,
@@ -895,10 +911,22 @@ class PlayerController(context: Context) {
             _uiState.update { it.copy(pendingCredentialPrompt = null, browserError = null) }
             refreshSavedMetadata()
             if (pending != null && pending.server.id == serverId && !pending.targetUri.isNullOrBlank()) {
+                val targetTitle = pending.targetTitle ?: pending.server.name
+                val chain = DirectoryAncestorBuilder.buildChain(
+                    targetUri = pending.targetUri,
+                    targetTitle = targetTitle,
+                    protocol = pending.server.protocol,
+                    localRoots = localProvider.defaultRootPaths(),
+                    server = findServerForUri(pending.targetUri) ?: pending.server,
+                )
                 loadDirectoryInternal(
                     uri = pending.targetUri,
-                    title = pending.targetTitle ?: pending.server.name,
-                    recordMode = if (_uiState.value.navHistory.entries.isEmpty()) HistoryRecordMode.RESET else HistoryRecordMode.KEEP,
+                    title = targetTitle,
+                    recordMode = if (_uiState.value.navHistory.entries.isEmpty()) {
+                        HistoryRecordMode.Seed(chain)
+                    } else {
+                        HistoryRecordMode.Keep
+                    },
                 )
             }
         }
@@ -1429,10 +1457,10 @@ class PlayerController(context: Context) {
             engine.setPlaybackSpeed(_uiState.value.playbackSpeed)
             rebindActiveVideoEntity()
 
-            // Safety valve: if first frame hasn't arrived within 2.5s (e.g. slow stream), allow
-            // priority preview strip extraction for the active video to resume cleanly.
+            // Safety valve: if first frame hasn't arrived within 1.5s (e.g. MV-HEVC / slow stream),
+            // allow background 20-frame scrub strip extraction for the active video to start.
             launch {
-                delay(2_500L)
+                delay(1_500L)
                 if (sessionId == openSessionId) {
                     previewManager.setPausedForOpening(false)
                     previewManager.prioritizeForPlayback(file, _uiState.value.vrDecision.spec.stereoLayout)

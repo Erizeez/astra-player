@@ -7,7 +7,9 @@ import com.astra.player.model.NasServerConfig
 import com.astra.player.model.SortDirection
 import com.astra.player.model.SourceProtocol
 import com.astra.player.model.VirtualFile
+import com.astra.player.player.DirectoryAncestorBuilder
 import com.astra.player.player.DirectoryHistory
+import com.astra.player.player.DirectoryNavEntry
 import com.astra.player.player.ServerReachabilityProbe
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -140,6 +142,107 @@ class DirectoryHistoryAndReachabilityTest {
         assertEquals(
             listOf("ep1.mp4", "ep10.mp4", "ep2.mp4"),
             FileSorter.sortEntries(raw, FileSortSpec(FileSortField.SIZE, SortDirection.DESC)).filter { !it.isDirectory }.map { it.name },
+        )
+    }
+
+    @Test
+    fun ancestorBuilderSeedsLocalSmbWebDavAndDlnaChainsForBackAndForward() {
+        val localRoots = listOf(
+            "本机存储根目录" to "file:///storage/emulated/0",
+            "本机 Movies" to "file:///storage/emulated/0/Movies",
+        )
+        val localChain = DirectoryAncestorBuilder.buildChain(
+            targetUri = "file:///storage/emulated/0/Movies/VR/Demo%20Scene",
+            targetTitle = "Demo Scene",
+            protocol = SourceProtocol.LOCAL,
+            localRoots = localRoots,
+        )
+        assertEquals(
+            listOf(
+                DirectoryNavEntry("本机 Movies", "file:///storage/emulated/0/Movies"),
+                DirectoryNavEntry("VR", "file:///storage/emulated/0/Movies/VR"),
+                DirectoryNavEntry("Demo Scene", "file:///storage/emulated/0/Movies/VR/Demo%20Scene"),
+            ),
+            localChain,
+        )
+
+        var hist = DirectoryHistory().seed(localChain)
+        assertTrue(hist.canGoBack)
+        assertFalse(hist.canGoForward)
+        assertEquals("Demo Scene", hist.current?.title)
+        hist = hist.back()
+        assertEquals("VR", hist.current?.title)
+        assertTrue(hist.canGoBack)
+        assertTrue(hist.canGoForward)
+        hist = hist.back()
+        assertEquals("本机 Movies", hist.current?.title)
+        assertFalse(hist.canGoBack)
+        hist = hist.forward()
+        assertEquals("VR", hist.current?.title)
+
+        val smbServer = NasServerConfig(
+            id = "nas1",
+            name = "HomeNAS",
+            protocol = SourceProtocol.SMB,
+            host = "192.168.1.20",
+            shareName = "Media",
+        )
+        val smbChain = DirectoryAncestorBuilder.buildChain(
+            targetUri = "smb://nas1/Media/8K/Concert",
+            targetTitle = "Concert",
+            protocol = SourceProtocol.SMB,
+            server = smbServer,
+        )
+        assertEquals(
+            listOf(
+                DirectoryNavEntry("HomeNAS", "smb://nas1/Media"),
+                DirectoryNavEntry("8K", "smb://nas1/Media/8K"),
+                DirectoryNavEntry("Concert", "smb://nas1/Media/8K/Concert"),
+            ),
+            smbChain,
+        )
+
+        val webdavServer = NasServerConfig(
+            id = "dav1",
+            name = "CloudDAV",
+            protocol = SourceProtocol.WEBDAV,
+            host = "nas.local",
+            basePath = "/",
+        )
+        val davChain = DirectoryAncestorBuilder.buildChain(
+            targetUri = "webdav://dav1/Movies/Sub%2B1/Test",
+            targetTitle = "Test",
+            protocol = SourceProtocol.WEBDAV,
+            server = webdavServer,
+        )
+        assertEquals(
+            listOf(
+                DirectoryNavEntry("CloudDAV", "webdav://dav1/"),
+                DirectoryNavEntry("Movies", "webdav://dav1/Movies"),
+                DirectoryNavEntry("Sub+1", "webdav://dav1/Movies/Sub%2B1"),
+                DirectoryNavEntry("Test", "webdav://dav1/Movies/Sub%2B1/Test"),
+            ),
+            davChain,
+        )
+
+        val dlnaServer = NasServerConfig(
+            id = "dlna1",
+            name = "MiniDLNA",
+            protocol = SourceProtocol.DLNA,
+            host = "192.168.1.30",
+        )
+        val dlnaChain = DirectoryAncestorBuilder.buildChain(
+            targetUri = "dlna://dlna1/64$1",
+            targetTitle = "Folders",
+            protocol = SourceProtocol.DLNA,
+            server = dlnaServer,
+        )
+        assertEquals(
+            listOf(
+                DirectoryNavEntry("MiniDLNA", "dlna://dlna1/0"),
+                DirectoryNavEntry("Folders", "dlna://dlna1/64$1"),
+            ),
+            dlnaChain,
         )
     }
 }

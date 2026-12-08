@@ -117,4 +117,47 @@ class PreviewCoverOnlyModeTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun standaloneHdCoverStores512x288AndCornerLumasWithoutTouchingStripCache() {
+        val tempDir = Files.createTempDirectory("astra_hd_cover_cache_test").toFile()
+        try {
+            val store = PreviewCacheStore(
+                cacheDir = tempDir,
+                prefs = InMemoryPrefs(),
+                cipher = AesGcmPreviewCipher.createInMemoryTestCipher(),
+            )
+            val mediaKey = "smb://nas1/Movies/demo.mp4#8192"
+            val saved = store.putHdCover(
+                mediaKey = mediaKey,
+                webpBytes = byteArrayOf(9, 8, 7, 6, 5),
+                durationMs = 245_000L,
+                coverSlot = 2,
+                topLeftLuma = 18.5f,
+                bottomRightLuma = 212.0f,
+            )
+            assertNotNull(saved)
+            assertTrue(saved!!.isHdCover)
+            assertEquals(512, saved.tileWidth)
+            assertEquals(288, saved.tileHeight)
+            assertTrue(store.hasHdCoverCached(mediaKey))
+            assertFalse(store.hasCompleteCached(mediaKey))
+
+            val hit = store.readHdCover(mediaKey)
+            assertNotNull(hit)
+            assertEquals(245_000L, hit!!.first.durationMs)
+            assertEquals(18.5f, hit.first.topLeftLuma, 0.1f)
+            assertEquals(212.0f, hit.first.bottomRightLuma, 0.1f)
+            assertEquals(5, hit.second.size)
+
+            // Prune keeps valid HD cover records alongside 20-frame strip records
+            assertEquals(0, store.validateAndPruneInvalidEntries())
+            assertTrue(store.hasHdCoverCached(mediaKey))
+
+            store.remove(mediaKey)
+            assertFalse(store.hasHdCoverCached(mediaKey))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

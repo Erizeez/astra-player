@@ -32,6 +32,9 @@ data class PreviewStripRecord(
     val blackFrameMask: Long = 0L,
     val coverSlot: Int = -1,
     val isCoverOnly: Boolean = false,
+    val isHdCover: Boolean = false,
+    val topLeftLuma: Float = -1f,
+    val bottomRightLuma: Float = -1f,
 ) {
     val isComplete: Boolean
         get() {
@@ -270,14 +273,51 @@ class PreviewCacheStore(
         rec.hasCoverReady && isRecordAndFileUsableLocked(rec, File(cacheDir, rec.hashedFileName))
     }
 
+    fun hasHdCoverCached(mediaKey: String): Boolean =
+        hasCompleteCached(PreviewStripLayout.hdCoverCacheKey(mediaKey))
+
+    fun readHdCover(mediaKey: String): Pair<PreviewStripRecord, ByteArray>? =
+        read(PreviewStripLayout.hdCoverCacheKey(mediaKey), requireComplete = true)
+
+    fun putHdCover(
+        mediaKey: String,
+        webpBytes: ByteArray,
+        durationMs: Long,
+        coverSlot: Int,
+        topLeftLuma: Float,
+        bottomRightLuma: Float,
+    ): PreviewStripRecord? = put(
+        mediaKey = PreviewStripLayout.hdCoverCacheKey(mediaKey),
+        webpBytes = webpBytes,
+        frameCount = 1,
+        tileWidth = PreviewStripLayout.HD_COVER_WIDTH_PX,
+        tileHeight = PreviewStripLayout.HD_COVER_HEIGHT_PX,
+        durationMs = durationMs,
+        populatedCount = 1,
+        schemaVersion = PreviewStripLayout.HD_COVER_CACHE_SCHEMA_VERSION,
+        populatedMask = 1L,
+        blackFrameMask = 0L,
+        coverSlot = coverSlot,
+        isCoverOnly = true,
+        isHdCover = true,
+        topLeftLuma = topLeftLuma,
+        bottomRightLuma = bottomRightLuma,
+    )
+
     /**
-     * Deletes a single cached strip from disk and index (e.g. when bitmap decode/dimension check fails).
+     * Deletes cached strip (and companion HD cover) from disk and index.
      */
     fun remove(mediaKey: String) = synchronized(lock) {
         val index = loadIndexLocked()
-        val rec = index.remove(mediaKey) ?: return
-        runCatching { File(cacheDir, rec.hashedFileName).delete() }
-        saveIndexLocked(index)
+        var changed = false
+        listOf(mediaKey, PreviewStripLayout.hdCoverCacheKey(mediaKey)).forEach { key ->
+            val rec = index.remove(key)
+            if (rec != null) {
+                runCatching { File(cacheDir, rec.hashedFileName).delete() }
+                changed = true
+            }
+        }
+        if (changed) saveIndexLocked(index)
     }
 
     /**
@@ -326,6 +366,15 @@ class PreviewCacheStore(
 
     private fun isRecordAndFileCompleteLocked(rec: PreviewStripRecord, file: File): Boolean {
         if (!isRecordAndFileUsableLocked(rec, file)) return false
+        if (rec.isHdCover || PreviewStripLayout.isHdCoverCacheKey(rec.mediaKey)) {
+            return PreviewStripLayout.isValidHdCoverRecord(
+                schemaVersion = rec.schemaVersion,
+                frameCount = rec.frameCount,
+                width = rec.tileWidth,
+                height = rec.tileHeight,
+                durationMs = rec.durationMs,
+            )
+        }
         return PreviewStripLayout.isValidCacheRecord(
             schemaVersion = rec.schemaVersion,
             frameCount = rec.frameCount,
@@ -341,6 +390,15 @@ class PreviewCacheStore(
         val actualLen = file.length()
         if (actualLen <= 0L) return false
         if (rec.byteSize > 0L && actualLen != rec.byteSize) return false
+        if (rec.isHdCover || PreviewStripLayout.isHdCoverCacheKey(rec.mediaKey)) {
+            return PreviewStripLayout.isValidHdCoverRecord(
+                schemaVersion = rec.schemaVersion,
+                frameCount = rec.frameCount,
+                width = rec.tileWidth,
+                height = rec.tileHeight,
+                durationMs = rec.durationMs,
+            )
+        }
         return PreviewStripLayout.isValidIncrementalCacheRecord(
             schemaVersion = rec.schemaVersion,
             frameCount = rec.frameCount,
@@ -376,6 +434,9 @@ class PreviewCacheStore(
         blackFrameMask: Long = 0L,
         coverSlot: Int = -1,
         isCoverOnly: Boolean = false,
+        isHdCover: Boolean = false,
+        topLeftLuma: Float = -1f,
+        bottomRightLuma: Float = -1f,
     ): PreviewStripRecord? {
         if (!isDiskCacheEnabled()) return null
         val hashedName = "${sha256Hex("$localSalt:$mediaKey")}.ast"
@@ -438,6 +499,9 @@ class PreviewCacheStore(
                 blackFrameMask = blackFrameMask and normalizedMask,
                 coverSlot = coverSlot,
                 isCoverOnly = isCoverOnly,
+                isHdCover = isHdCover,
+                topLeftLuma = topLeftLuma,
+                bottomRightLuma = bottomRightLuma,
             )
             index[mediaKey] = record
             evictIfNeededLocked(index)
@@ -510,6 +574,9 @@ class PreviewCacheStore(
                         blackFrameMask = o.optLong("bm", 0L),
                         coverSlot = o.optInt("cs", -1),
                         isCoverOnly = o.optBoolean("co", false),
+                        isHdCover = o.optBoolean("hc", false),
+                        topLeftLuma = o.optDouble("tl", -1.0).toFloat(),
+                        bottomRightLuma = o.optDouble("br", -1.0).toFloat(),
                     )
                 }
             }
@@ -537,6 +604,9 @@ class PreviewCacheStore(
                     if (rec.blackFrameMask != 0L) put("bm", rec.blackFrameMask)
                     if (rec.coverSlot >= 0) put("cs", rec.coverSlot)
                     if (rec.isCoverOnly) put("co", true)
+                    if (rec.isHdCover) put("hc", true)
+                    if (rec.topLeftLuma >= 0f) put("tl", rec.topLeftLuma.toDouble())
+                    if (rec.bottomRightLuma >= 0f) put("br", rec.bottomRightLuma.toDouble())
                 }
             )
         }

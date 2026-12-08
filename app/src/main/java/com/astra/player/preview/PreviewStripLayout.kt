@@ -15,6 +15,28 @@ object PreviewStripLayout {
     const val TILE_HEIGHT_PX = 108
     const val PHASE1_FAST_SLOTS = 4
 
+    // Dedicated high-resolution single cover spec (independent of compact 20-frame scrub strips)
+    const val HD_COVER_CACHE_SCHEMA_VERSION = 1
+    const val HD_COVER_WIDTH_PX = 512
+    const val HD_COVER_HEIGHT_PX = 288
+    private const val HD_COVER_KEY_SUFFIX = "::hdcover_v1"
+
+    fun hdCoverCacheKey(mediaKey: String): String = "$mediaKey$HD_COVER_KEY_SUFFIX"
+
+    fun isHdCoverCacheKey(cacheKey: String): Boolean = cacheKey.endsWith(HD_COVER_KEY_SUFFIX)
+
+    fun isValidHdCoverRecord(
+        schemaVersion: Int,
+        frameCount: Int,
+        width: Int,
+        height: Int,
+        durationMs: Long,
+    ): Boolean = schemaVersion == HD_COVER_CACHE_SCHEMA_VERSION &&
+        frameCount == 1 &&
+        width == HD_COVER_WIDTH_PX &&
+        height == HD_COVER_HEIGHT_PX &&
+        durationMs > 0L
+
     /**
      * Single source of truth for how many preview frames a video of [durationMs] should have.
      */

@@ -640,6 +640,7 @@ private fun ColumnScope.DirectoryBrowserView(
         val visibleEntries = state.entries.filter { it.isDirectory || it.isVideo }
         val hasAnySubInDir = state.entries.any { it.isSubtitle }
         val previewStrips by controller.previewStripsFlow.collectAsState()
+        val hdCovers by controller.hdCoversFlow.collectAsState()
 
         if (visibleEntries.isEmpty() && (state.browserError != null || isServerOffline)) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -836,6 +837,7 @@ private fun ColumnScope.DirectoryBrowserView(
                             ?: FilenameVrClassifier.classify(entry.name)?.spec?.displayLabel
                         val mediaKey = AstraDatabase.buildMediaKey(entry.uri, entry.sizeBytes)
                         val strip = previewStrips[mediaKey]
+                        val hdCover = hdCovers[mediaKey]
                         val hist = historyByKey[mediaKey]
                         val progressFrac = if (hist != null && hist.durationMs > 0L) {
                             (hist.positionMs.toFloat() / hist.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -853,6 +855,7 @@ private fun ColumnScope.DirectoryBrowserView(
                         ) {
                             SingleCoverThumbnail(
                                 strip = strip,
+                                hdCover = hdCover,
                                 skipBlackFrames = state.skipBlackCoverFrames,
                                 badgeText = vrHint,
                                 durationLabel = hist?.durationMs?.takeIf { it > 0L }?.let { formatDurationMs(it) },
@@ -945,6 +948,7 @@ private fun ColumnScope.DirectoryBrowserView(
                         }.joinToString(" · ")
                         val mediaKey = AstraDatabase.buildMediaKey(entry.uri, entry.sizeBytes)
                         val strip = previewStrips[mediaKey]
+                        val hdCover = hdCovers[mediaKey]
                         val hist = historyByKey[mediaKey]
                         val progressFrac = if (hist != null && hist.durationMs > 0L) {
                             (hist.positionMs.toFloat() / hist.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -959,6 +963,7 @@ private fun ColumnScope.DirectoryBrowserView(
                                 leadingContent = {
                                     SingleCoverThumbnail(
                                         strip = strip,
+                                        hdCover = hdCover,
                                         skipBlackFrames = state.skipBlackCoverFrames,
                                         durationLabel = hist?.durationMs?.takeIf { it > 0L }?.let { formatDurationMs(it) },
                                         progressFraction = progressFrac,

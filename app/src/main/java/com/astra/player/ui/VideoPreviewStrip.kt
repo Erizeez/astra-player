@@ -2,6 +2,7 @@ package com.astra.player.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -22,6 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
@@ -37,6 +40,9 @@ import androidx.compose.runtime.setValue
 import com.astra.player.R
 import com.astra.player.model.formatDurationMs
 import com.astra.player.player.ScrubPreviewState
+import com.astra.player.preview.CoverBadgeContrast
+import com.astra.player.preview.CoverCornerLuma
+import com.astra.player.preview.LoadedHdCover
 import com.astra.player.preview.LoadedPreviewStrip
 import com.astra.player.preview.PreviewStripLayout
 import com.pico.spatial.ui.design.Icon
@@ -220,7 +226,7 @@ fun FloatingScrubPreviewOverlay(
 
     val containerMod = if (applyViewGlassMaterial) {
         modifier
-            .width(900.dp)
+            .width(960.dp)
             .clip(RoundedCornerShape(22.dp))
             .backgroundMaterial(
                 enable = true,
@@ -230,7 +236,7 @@ fun FloatingScrubPreviewOverlay(
             .padding(horizontal = 14.dp, vertical = 10.dp)
     } else {
         modifier
-            .width(900.dp)
+            .width(960.dp)
             .padding(horizontal = 14.dp, vertical = 10.dp)
     }
 
@@ -307,6 +313,7 @@ fun SingleCoverThumbnail(
     strip: LoadedPreviewStrip?,
     skipBlackFrames: Boolean,
     modifier: Modifier = Modifier,
+    hdCover: LoadedHdCover? = null,
     cornerRadius: Dp = 10.dp,
     badgeText: String? = null,
     durationLabel: String? = null,
@@ -316,8 +323,37 @@ fun SingleCoverThumbnail(
     val coverSlot = remember(strip?.populatedMask, strip?.blackFrameMask, strip?.preferredCoverSlot, skipBlackFrames) {
         strip?.resolveCoverSlot(skipBlackFrames)
     }
-    val imageBitmap = remember(strip?.spriteBitmap, strip?.revision) {
-        strip?.spriteBitmap?.asImageBitmap()
+    val hdImageBitmap = remember(hdCover?.bitmap, hdCover?.revision) {
+        hdCover?.bitmap?.takeUnless { it.isRecycled }?.asImageBitmap()
+    }
+    val stripImageBitmap = remember(strip?.spriteBitmap, strip?.revision) {
+        strip?.spriteBitmap?.takeUnless { it.isRecycled }?.asImageBitmap()
+    }
+    val fallbackCorners = remember(strip?.spriteBitmap, strip?.revision, coverSlot, hdImageBitmap) {
+        if (hdImageBitmap != null || strip == null || coverSlot == null || strip.spriteBitmap.isRecycled) {
+            CoverCornerLuma()
+        } else {
+            val bmp = strip.spriteBitmap
+            val sx = (coverSlot * strip.tileWidth).coerceIn(0, (bmp.width - 1).coerceAtLeast(0))
+            val tw = strip.tileWidth.coerceAtMost(bmp.width - sx)
+            val th = strip.tileHeight.coerceAtMost(bmp.height)
+            if (tw > 0 && th > 0) {
+                val px = IntArray(tw * th)
+                runCatching { bmp.getPixels(px, 0, tw, sx, 0, tw, th) }
+                    .map { CoverBadgeContrast.sampleCornerLumas(px, tw, th) }
+                    .getOrDefault(CoverCornerLuma())
+            } else {
+                CoverCornerLuma()
+            }
+        }
+    }
+    val topLeftPalette = remember(hdCover?.topLeftLuma, fallbackCorners.topLeftLuma, hdImageBitmap) {
+        val luma = if (hdImageBitmap != null) hdCover?.topLeftLuma ?: -1f else fallbackCorners.topLeftLuma
+        CoverBadgeContrast.resolveBadgePalette(luma)
+    }
+    val bottomRightPalette = remember(hdCover?.bottomRightLuma, fallbackCorners.bottomRightLuma, hdImageBitmap) {
+        val luma = if (hdImageBitmap != null) hdCover?.bottomRightLuma ?: -1f else fallbackCorners.bottomRightLuma
+        CoverBadgeContrast.resolveBadgePalette(luma)
     }
 
     Box(
@@ -325,7 +361,33 @@ fun SingleCoverThumbnail(
             .clip(RoundedCornerShape(cornerRadius))
             .background(PicoTheme.colorScheme.fillTertiary),
     ) {
-        if (strip != null && imageBitmap != null && coverSlot != null) {
+        if (hdImageBitmap != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val dstW = size.width.roundToInt().coerceAtLeast(1)
+                val dstH = size.height.roundToInt().coerceAtLeast(1)
+                val imgW = hdImageBitmap.width
+                val imgH = hdImageBitmap.height
+                val dstAspect = size.width / size.height.coerceAtLeast(1f)
+                val srcAspect = imgW.toFloat() / imgH.toFloat().coerceAtLeast(1f)
+                val (srcOffset, srcSize) = if (srcAspect > dstAspect) {
+                    val cropW = (imgH * dstAspect).roundToInt().coerceIn(1, imgW)
+                    val dx = (imgW - cropW) / 2
+                    IntOffset(dx, 0) to IntSize(cropW, imgH)
+                } else {
+                    val cropH = (imgW / dstAspect).roundToInt().coerceIn(1, imgH)
+                    val dy = (imgH - cropH) / 2
+                    IntOffset(0, dy) to IntSize(imgW, cropH)
+                }
+                drawImage(
+                    image = hdImageBitmap,
+                    srcOffset = srcOffset,
+                    srcSize = srcSize,
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(dstW, dstH),
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
+        } else if (strip != null && stripImageBitmap != null && coverSlot != null) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val dstW = size.width.roundToInt().coerceAtLeast(1)
                 val dstH = size.height.roundToInt().coerceAtLeast(1)
@@ -341,11 +403,12 @@ fun SingleCoverThumbnail(
                     IntOffset(coverSlot * strip.tileWidth, dy) to IntSize(strip.tileWidth, cropH)
                 }
                 drawImage(
-                    image = imageBitmap,
+                    image = stripImageBitmap,
                     srcOffset = srcOffset,
                     srcSize = srcSize,
                     dstOffset = IntOffset.Zero,
                     dstSize = IntSize(dstW, dstH),
+                    filterQuality = FilterQuality.Medium,
                 )
             }
         } else {
@@ -365,32 +428,36 @@ fun SingleCoverThumbnail(
                     .align(Alignment.TopStart)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(PicoTheme.colorScheme.fillPrimary.copy(alpha = 0.72f))
+                    .background(Color(topLeftPalette.containerArgb))
+                    .border(0.75.dp, Color(topLeftPalette.borderArgb), RoundedCornerShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
                     text = badgeText,
                     style = PicoTheme.typography.labelSmall,
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = Color(topLeftPalette.contentArgb),
                     maxLines = 1,
                 )
             }
         }
 
-        val resolvedDuration = durationLabel ?: strip?.durationMs?.takeIf { it > 0L }?.let { formatDurationMs(it) }
+        val resolvedDuration = durationLabel
+            ?: hdCover?.durationMs?.takeIf { it > 0L }?.let { formatDurationMs(it) }
+            ?: strip?.durationMs?.takeIf { it > 0L }?.let { formatDurationMs(it) }
         if (!resolvedDuration.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(PicoTheme.colorScheme.fillPrimary.copy(alpha = 0.72f))
+                    .background(Color(bottomRightPalette.containerArgb))
+                    .border(0.75.dp, Color(bottomRightPalette.borderArgb), RoundedCornerShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
                     text = resolvedDuration,
                     style = PicoTheme.typography.labelSmall,
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = Color(bottomRightPalette.contentArgb),
                     maxLines = 1,
                 )
             }

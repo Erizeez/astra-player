@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -153,7 +154,7 @@ fun UnifiedPlayerControlCard(
 
     val cardModifier = if (applyViewGlassMaterial) {
         modifier
-            .width(900.dp)
+            .width(960.dp)
             .clip(RoundedCornerShape(28.dp))
             .backgroundMaterial(
                 enable = true,
@@ -165,7 +166,7 @@ fun UnifiedPlayerControlCard(
         // Inside Stage AttachmentPanel, frosted glass blur & corner radius are provided natively
         // by AttachmentPanelStyle(backgroundMaterial = Material.Regular, cornerRadius = 28.dp).
         modifier
-            .width(900.dp)
+            .width(960.dp)
             .padding(horizontal = 20.dp, vertical = 14.dp)
     }
 
@@ -300,6 +301,7 @@ fun UnifiedPlayerControlCard(
                         onUserInteraction()
                         onDrawerChange(if (checked) ActiveDrawer.VR_FORMAT else ActiveDrawer.NONE)
                     },
+                    modifier = Modifier.widthIn(max = 128.dp),
                     size = ButtonDefaults.Regular,
                     colors = AstraButtonStyles.toggleButtonColors(),
                 ) {
@@ -397,16 +399,32 @@ fun UnifiedPlayerControlCard(
                     )
                 }
 
-                // Seamless zero-flicker progressive passthrough toggle
-                ToggleButton(
+                // Seamless zero-flicker progressive passthrough toggle (eye icon)
+                ToggleIconButton(
                     checked = state.usePassthroughInStage,
                     onCheckedChange = { enablePassthrough ->
                         onUserInteraction()
                         onTogglePassthrough(enablePassthrough)
                     },
-                    size = ButtonDefaults.Regular,
-                    colors = AstraButtonStyles.toggleButtonColors(),
-                ) { Text("透视") }
+                    size = ToggleIconButtonDefaults.Regular,
+                    colors = AstraButtonStyles.toggleIconColors(),
+                ) {
+                    Icon(
+                        painter = painterResource(
+                            if (state.usePassthroughInStage) {
+                                R.drawable.ic_astra_passthrough_on
+                            } else {
+                                R.drawable.ic_astra_passthrough_off
+                            }
+                        ),
+                        contentDescription = if (state.usePassthroughInStage) {
+                            "关闭透视环境"
+                        } else {
+                            "开启透视环境"
+                        },
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
             }
         }
     }

@@ -314,7 +314,7 @@ private fun ColumnScope.PreviewCacheSettingsTab(
                 headlineContent = { Text("自动提取列表多帧预览条（20 帧）") },
                 supportingContent = {
                     Text(
-                        "默认关闭以节省资源。开启后浏览目录将自动提取多张缩略图，会增加 CPU、局域网流量与缓存占用",
+                        "默认仅提取 512×288 独立高清封面以节省资源；开启后浏览目录将自动预提取 20 帧缩略图。即使关闭本项，播放视频时仍会在后台为当前视频准备进度条预览",
                         color = PicoTheme.colorScheme.labelSecondary,
                     )
                 },
