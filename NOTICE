@@ -1,0 +1,14 @@
+Required Notice: Copyright (c) 2026 Erizeez (https://github.com/Erizeez/astra-player)
+
+Astra Player is licensed under the PolyForm Noncommercial License 1.0.0.
+See the LICENSE file in this repository for the full license terms:
+https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Commercial Licensing & Brand Notice:
+- Commercial use, paid redistribution, ad-supported distribution, or publishing
+  compiled binaries to commercial app stores requires a separate commercial
+  license from the copyright holder (Erizeez).
+- The "Astra Player" name, application ID (`com.eriz.astraplayer`), and original
+  launcher/branding artwork under `design/` and `app/src/main/res/mipmap-*` remain
+  the exclusive property of the copyright holder and may not be used to endorse
+  or misrepresent unofficial builds.
