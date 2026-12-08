@@ -34,6 +34,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,6 +64,7 @@ import com.astra.player.model.formatByteSize
 import com.astra.player.model.formatDurationMs
 import com.astra.player.platform.StoragePermissions
 import com.astra.player.player.AstraUiState
+import com.astra.player.player.LibraryScrollMemory
 import com.astra.player.player.PlayerController
 import com.astra.player.player.ServerReachability
 import com.astra.player.player.SidebarDestination
@@ -745,36 +748,47 @@ private fun ColumnScope.DirectoryBrowserView(
         val historyByKey = remember(state.recentHistory) {
             state.recentHistory.associateBy { it.mediaKey }
         }
+        val dirScrollKey = LibraryScrollMemory.directoryScopeKey(state.currentDirUri)
 
-        if (state.libraryViewMode == LibraryViewMode.GRID) {
-            val gridState = rememberLazyGridState()
-            LaunchedEffect(state.sortSpec) {
-                if (visibleEntries.isNotEmpty()) {
-                    gridState.scrollToItem(0)
+        key(dirScrollKey) {
+            if (state.libraryViewMode == LibraryViewMode.GRID) {
+                val initialScroll = remember(dirScrollKey) {
+                    controller.getSavedScrollPosition(dirScrollKey, visibleEntries.size)
                 }
-            }
-            LaunchedEffect(gridState, visibleEntries, state.currentDirUri) {
-                snapshotFlow {
-                    gridState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
-                        visibleEntries.getOrNull(info.index)?.takeIf { it.isVideo }
-                    }
-                }
-                    .distinctUntilChanged { a, b -> a.map { it.uri } == b.map { it.uri } }
-                    .collect { visibleVideos ->
-                        if (visibleVideos.isNotEmpty()) {
-                            controller.prioritizeVisibleVideos(state.currentDirUri, visibleVideos)
+                val gridState = rememberLazyGridState(
+                    initialFirstVisibleItemIndex = initialScroll.firstVisibleItemIndex,
+                    initialFirstVisibleItemScrollOffset = initialScroll.firstVisibleItemScrollOffset,
+                )
+                BindScrollMemoryEffect(
+                    scopeKey = dirScrollKey,
+                    controller = controller,
+                    sortResetToken = state.sortResetToken,
+                    hasItems = visibleEntries.isNotEmpty(),
+                    readPosition = { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset },
+                    onResetToTop = { gridState.scrollToItem(0) },
+                )
+                LaunchedEffect(gridState, visibleEntries, state.currentDirUri) {
+                    snapshotFlow {
+                        gridState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                            visibleEntries.getOrNull(info.index)?.takeIf { it.isVideo }
                         }
                     }
-            }
+                        .distinctUntilChanged { a, b -> a.map { it.uri } == b.map { it.uri } }
+                        .collect { visibleVideos ->
+                            if (visibleVideos.isNotEmpty()) {
+                                controller.prioritizeVisibleVideos(state.currentDirUri, visibleVideos)
+                            }
+                        }
+                }
 
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 196.dp),
-                state = gridState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                contentPadding = PaddingValues(top = 4.dp, bottom = 14.dp),
-            ) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 196.dp),
+                    state = gridState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 14.dp),
+                ) {
                 gridItems(visibleEntries, key = { it.uri }) { entry ->
                     val cardShape = RoundedCornerShape(14.dp)
                     if (entry.isDirectory) {
@@ -862,32 +876,41 @@ private fun ColumnScope.DirectoryBrowserView(
                     }
                 }
             }
-        } else {
-            val listState = rememberLazyListState()
-            LaunchedEffect(state.sortSpec) {
-                if (visibleEntries.isNotEmpty()) {
-                    listState.scrollToItem(0)
+            } else {
+                val initialScroll = remember(dirScrollKey) {
+                    controller.getSavedScrollPosition(dirScrollKey, visibleEntries.size)
                 }
-            }
-            LaunchedEffect(listState, visibleEntries, state.currentDirUri) {
-                snapshotFlow {
-                    listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
-                        visibleEntries.getOrNull(info.index)?.takeIf { it.isVideo }
-                    }
-                }
-                    .distinctUntilChanged { a, b -> a.map { it.uri } == b.map { it.uri } }
-                    .collect { visibleVideos ->
-                        if (visibleVideos.isNotEmpty()) {
-                            controller.prioritizeVisibleVideos(state.currentDirUri, visibleVideos)
+                val listState = rememberLazyListState(
+                    initialFirstVisibleItemIndex = initialScroll.firstVisibleItemIndex,
+                    initialFirstVisibleItemScrollOffset = initialScroll.firstVisibleItemScrollOffset,
+                )
+                BindScrollMemoryEffect(
+                    scopeKey = dirScrollKey,
+                    controller = controller,
+                    sortResetToken = state.sortResetToken,
+                    hasItems = visibleEntries.isNotEmpty(),
+                    readPosition = { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset },
+                    onResetToTop = { listState.scrollToItem(0) },
+                )
+                LaunchedEffect(listState, visibleEntries, state.currentDirUri) {
+                    snapshotFlow {
+                        listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                            visibleEntries.getOrNull(info.index)?.takeIf { it.isVideo }
                         }
                     }
-            }
+                        .distinctUntilChanged { a, b -> a.map { it.uri } == b.map { it.uri } }
+                        .collect { visibleVideos ->
+                            if (visibleVideos.isNotEmpty()) {
+                                controller.prioritizeVisibleVideos(state.currentDirUri, visibleVideos)
+                            }
+                        }
+                }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
                 items(visibleEntries, key = { it.uri }) { entry ->
                     if (entry.isDirectory) {
                         ListItem(
@@ -1012,6 +1035,40 @@ private fun ColumnScope.DirectoryBrowserView(
                     }
                 }
             }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BindScrollMemoryEffect(
+    scopeKey: String,
+    controller: PlayerController,
+    sortResetToken: Int,
+    hasItems: Boolean,
+    readPosition: () -> Pair<Int, Int>,
+    onResetToTop: suspend () -> Unit,
+) {
+    var handledSortResetToken by remember(scopeKey) { mutableIntStateOf(sortResetToken) }
+    LaunchedEffect(sortResetToken) {
+        if (sortResetToken != handledSortResetToken) {
+            handledSortResetToken = sortResetToken
+            if (hasItems) {
+                onResetToTop()
+            }
+        }
+    }
+    LaunchedEffect(scopeKey) {
+        snapshotFlow(readPosition)
+            .distinctUntilChanged()
+            .collect { (index, offset) ->
+                controller.saveScrollPosition(scopeKey, index, offset)
+            }
+    }
+    DisposableEffect(scopeKey) {
+        onDispose {
+            val (index, offset) = readPosition()
+            controller.saveScrollPosition(scopeKey, index, offset)
         }
     }
 }
@@ -1035,7 +1092,23 @@ private fun ColumnScope.RecentHistoryView(
         }
         return
     }
+    val initialScroll = remember {
+        controller.getSavedScrollPosition(LibraryScrollMemory.RECENT_SCOPE_KEY, state.recentHistory.size)
+    }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScroll.firstVisibleItemIndex,
+        initialFirstVisibleItemScrollOffset = initialScroll.firstVisibleItemScrollOffset,
+    )
+    BindScrollMemoryEffect(
+        scopeKey = LibraryScrollMemory.RECENT_SCOPE_KEY,
+        controller = controller,
+        sortResetToken = 0,
+        hasItems = state.recentHistory.isNotEmpty(),
+        readPosition = { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset },
+        onResetToTop = {},
+    )
     LazyColumn(
+        state = listState,
         modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -1075,7 +1148,23 @@ private fun ColumnScope.FavoritesView(
         }
         return
     }
+    val initialScroll = remember {
+        controller.getSavedScrollPosition(LibraryScrollMemory.FAVORITES_SCOPE_KEY, state.favoriteDirs.size)
+    }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScroll.firstVisibleItemIndex,
+        initialFirstVisibleItemScrollOffset = initialScroll.firstVisibleItemScrollOffset,
+    )
+    BindScrollMemoryEffect(
+        scopeKey = LibraryScrollMemory.FAVORITES_SCOPE_KEY,
+        controller = controller,
+        sortResetToken = 0,
+        hasItems = state.favoriteDirs.isNotEmpty(),
+        readPosition = { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset },
+        onResetToTop = {},
+    )
     LazyColumn(
+        state = listState,
         modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {

@@ -130,6 +130,7 @@ data class AstraUiState(
     val navHistory: DirectoryHistory = DirectoryHistory(),
     val entries: List<VirtualFile> = emptyList(),
     val sortSpec: FileSortSpec = FileSortSpec(),
+    val sortResetToken: Int = 0,
     val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID,
     val listThumbnailStyle: ListThumbnailStyle = ListThumbnailStyle.SINGLE_COVER,
     val multiFrameLibraryPreviewEnabled: Boolean = false,
@@ -210,6 +211,56 @@ data class AstraUiState(
         get() = selectedServerId?.let { id -> savedServers.firstOrNull { it.id == id } }
 }
 
+data class LibraryScrollPosition(
+    val firstVisibleItemIndex: Int = 0,
+    val firstVisibleItemScrollOffset: Int = 0,
+)
+
+/**
+ * Remembers library scroll offsets per directory URI and top-level tab across destination switches
+ * and player open/close transitions. Pure-Kotlin so it can be verified directly in JVM unit tests.
+ */
+class LibraryScrollMemory {
+    private val positions = mutableMapOf<String, LibraryScrollPosition>()
+
+    @Synchronized
+    fun get(scopeKey: String, itemCount: Int = Int.MAX_VALUE): LibraryScrollPosition {
+        if (scopeKey.isBlank()) return LibraryScrollPosition()
+        val raw = positions[scopeKey] ?: return LibraryScrollPosition()
+        if (itemCount <= 0) return LibraryScrollPosition()
+        val clampedIndex = raw.firstVisibleItemIndex.coerceIn(0, (itemCount - 1).coerceAtLeast(0))
+        val offset = if (clampedIndex == raw.firstVisibleItemIndex) {
+            raw.firstVisibleItemScrollOffset.coerceAtLeast(0)
+        } else {
+            0
+        }
+        return LibraryScrollPosition(clampedIndex, offset)
+    }
+
+    @Synchronized
+    fun save(scopeKey: String, firstVisibleItemIndex: Int, firstVisibleItemScrollOffset: Int) {
+        if (scopeKey.isBlank()) return
+        positions[scopeKey] = LibraryScrollPosition(
+            firstVisibleItemIndex = firstVisibleItemIndex.coerceAtLeast(0),
+            firstVisibleItemScrollOffset = firstVisibleItemScrollOffset.coerceAtLeast(0),
+        )
+    }
+
+    @Synchronized
+    fun clearDirectoryScopes() {
+        positions.keys.removeAll { it.startsWith(DIR_PREFIX) }
+    }
+
+    companion object {
+        private const val DIR_PREFIX = "dir:"
+        const val RECENT_SCOPE_KEY = "tab:recent"
+        const val FAVORITES_SCOPE_KEY = "tab:favorites"
+
+        fun directoryScopeKey(dirUri: String?): String =
+            DIR_PREFIX + AstraDatabase.normalizeDirUri(dirUri.orEmpty())
+    }
+}
+
 class PlayerController(context: Context) {
 
     private val appContext = context.applicationContext
@@ -246,6 +297,15 @@ class PlayerController(context: Context) {
     // updates 3D entities smoothly without forcing full UI recomposition on every drag frame.
     private val _viewOrientationFlow = MutableStateFlow(StageViewOrientation())
     val viewOrientationFlow: StateFlow<StageViewOrientation> = _viewOrientationFlow.asStateFlow()
+
+    private val scrollMemory = LibraryScrollMemory()
+
+    fun getSavedScrollPosition(scopeKey: String, itemCount: Int = Int.MAX_VALUE): LibraryScrollPosition =
+        scrollMemory.get(scopeKey, itemCount)
+
+    fun saveScrollPosition(scopeKey: String, firstVisibleItemIndex: Int, firstVisibleItemScrollOffset: Int) {
+        scrollMemory.save(scopeKey, firstVisibleItemIndex, firstVisibleItemScrollOffset)
+    }
 
     val previewStripsFlow: StateFlow<Map<String, LoadedPreviewStrip>>
         get() = previewManager.stripsFlow
@@ -1359,7 +1419,12 @@ class PlayerController(context: Context) {
             }
 
             val preferMvHevc = initialDecision.spec.stereoLayout == com.astra.player.model.StereoLayout.MV_HEVC
-            engine.openMedia(file.uri, startPositionMs = resumeMs, preferMvHevc = preferMvHevc)
+            engine.openMedia(
+                file.uri,
+                startPositionMs = resumeMs,
+                preferMvHevc = preferMvHevc,
+                titleHint = file.name,
+            )
             engine.setVolume(_uiState.value.volume)
             engine.setPlaybackSpeed(_uiState.value.playbackSpeed)
             rebindActiveVideoEntity()
@@ -1667,9 +1732,11 @@ class PlayerController(context: Context) {
         }
         val hasPrev = playbackPlaylistIndex > 0
         val hasNext = playbackPlaylistIndex in 0 until (playbackPlaylist.size - 1)
+        scrollMemory.clearDirectoryScopes()
         _uiState.update { state ->
             state.copy(
                 sortSpec = nextSpec,
+                sortResetToken = state.sortResetToken + 1,
                 entries = reordered,
                 hasPreviousVideo = hasPrev,
                 hasNextVideo = hasNext,
@@ -1769,6 +1836,8 @@ class PlayerController(context: Context) {
     private var pendingStageDisposeSignal: CompletableDeferred<Unit>? = null
 
     fun isSwitchingStageStyle(): Boolean = isSwitchingStageStyle
+
+    fun isExitingStage(): Boolean = isExitingStage
 
     fun onImmersiveStageMounted(entity: Entity) {
         val prev = immersiveVideoEntity

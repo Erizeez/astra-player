@@ -129,7 +129,7 @@ fun ImmersiveStageScreen() {
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    if (mainWindowMinimized && !controller.isSwitchingStageStyle()) {
+                    if (mainWindowMinimized && !controller.isSwitchingStageStyle() && !controller.isExitingStage()) {
                         if (runCatching { stageNavigator.restoreWindowContainer(PlayerController.MAIN_WINDOW_ID) }.getOrDefault(false)) {
                             mainWindowMinimized = false
                         }
@@ -141,8 +141,9 @@ fun ImmersiveStageScreen() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            if (!controller.isSwitchingStageStyle()) {
+            if (mainWindowMinimized && !controller.isSwitchingStageStyle() && !controller.isExitingStage()) {
                 runCatching { stageNavigator.restoreWindowContainer(PlayerController.MAIN_WINDOW_ID) }
+                mainWindowMinimized = false
             }
         }
     }

@@ -2,6 +2,7 @@ package com.astra.player.vfs
 
 import android.util.Log
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.LinkedHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -265,8 +266,12 @@ class ReadAheadRingStream(
                     fetchedAny = true
                     try {
                         fetchChunkIntoCache(idx)
+                    } catch (_: InterruptedIOException) {
+                        return
                     } catch (e: IOException) {
-                        Log.w(TAG, "Prefetch chunk $idx failed: ${e.message}")
+                        if (!closed.get()) {
+                            Log.w(TAG, "Prefetch chunk $idx failed: ${e.message}")
+                        }
                         return
                     }
                 }

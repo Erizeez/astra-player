@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -325,8 +326,8 @@ class SmbMediaProvider(
     ) : RandomAccessMediaStream {
 
         @Volatile
-        private var smbFile: SmbFile = pool.openReadOnlyFile(server, shareName, smbPath)
-        override val contentLength: Long = smbFile.fileInformation.standardInformation.endOfFile
+        private var handle: SmbConnectionPool.OpenedSmbFile = pool.openReadOnlyHandle(server, shareName, smbPath)
+        override val contentLength: Long = handle.file.fileInformation.standardInformation.endOfFile
         override val supportsSeek: Boolean = true
         @Volatile
         private var closed = false
@@ -334,41 +335,60 @@ class SmbMediaProvider(
         @Synchronized
         @Throws(IOException::class)
         override fun readAt(offset: Long, buffer: ByteArray, dstOffset: Int, length: Int): Int {
-            if (closed) throw IOException("SmbRandomAccessStream closed")
+            if (closed) throw InterruptedIOException("SmbRandomAccessStream closed")
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("SMB readAt cancelled by interrupt")
+            }
             if (offset >= contentLength) return -1
             val toRead = min(length.toLong(), contentLength - offset).toInt()
             if (toRead <= 0) return -1
 
             var lastErr: Throwable? = null
             repeat(2) { attempt ->
+                if (closed || Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("SMB readAt cancelled")
+                }
                 try {
-                    val read = smbFile.read(buffer, offset, dstOffset, toRead)
+                    val read = handle.file.read(buffer, offset, dstOffset, toRead)
                     return if (read <= 0) -1 else read
                 } catch (e: SMBApiException) {
+                    if (closed || SmbConnectionPool.isInterruptCancellation(e)) {
+                        throw InterruptedIOException("SMB readAt cancelled").apply { initCause(e) }
+                    }
                     lastErr = e
                     Log.w(TAG, "SMB readAt($offset) API error (attempt ${attempt + 1}): ${e.status}")
-                    reopen()
+                    reopen(forceInvalidateShare = !runCatching { handle.share.isConnected }.getOrDefault(false))
                 } catch (t: Throwable) {
+                    if (closed || SmbConnectionPool.isInterruptCancellation(t)) {
+                        throw (t as? InterruptedIOException)
+                            ?: InterruptedIOException("SMB readAt cancelled").apply { initCause(t) }
+                    }
                     lastErr = t
                     Log.w(TAG, "SMB readAt($offset) IO error (attempt ${attempt + 1}): ${t.message}")
-                    reopen()
+                    reopen(forceInvalidateShare = true)
                 }
             }
             throw IOException("SMB readAt failed at offset=$offset on $smbPath", lastErr)
         }
 
         @Throws(IOException::class)
-        private fun reopen() {
-            runCatching { smbFile.close() }
-            pool.invalidateShare(server.id, shareName)
-            smbFile = pool.openReadOnlyFile(server, shareName, smbPath)
+        private fun reopen(forceInvalidateShare: Boolean) {
+            if (closed || Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("SMB reopen cancelled")
+            }
+            val current = handle
+            runCatching { current.file.close() }
+            if (forceInvalidateShare) {
+                pool.invalidateShareIfCurrent(server.id, shareName, current.share)
+            }
+            handle = pool.openReadOnlyHandle(server, shareName, smbPath)
         }
 
         @Synchronized
         override fun close() {
             if (closed) return
             closed = true
-            runCatching { smbFile.close() }
+            runCatching { handle.file.close() }
         }
     }
 

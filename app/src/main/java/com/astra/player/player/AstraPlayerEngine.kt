@@ -1,11 +1,15 @@
 package com.astra.player.player
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import android.view.SurfaceHolder
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -96,7 +100,7 @@ class AstraPlayerEngine(
     private val appContext = context.applicationContext
     private val streamHolder = SharedStreamHolder()
     private val localHttpProxy = LocalVfsHttpProxy(vfsRegistry, streamHolder)
-    private val trackSelector = DefaultTrackSelector(appContext)
+    private var trackSelector: DefaultTrackSelector? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scrubCoalescer = ScrubSeekCoalescer(minStepMs = 60L)
     private val spatialAudioBridge = SpatialAudioBridge(appContext)
@@ -104,9 +108,11 @@ class AstraPlayerEngine(
     @Volatile
     private var activeBackend: ActiveBackend = ActiveBackend.EXO_PLAYER
     private var activeUriString: String? = null
+    private var activeTitleHint: String? = null
     private var exoPlayer: ExoPlayer? = null
     private var surfaceRenderTexture: SurfaceRenderTexture? = null
     private var boundSurface: Surface? = null
+    private var boundSurfaceHolder: SurfaceRenderHolder? = null
 
     @Volatile
     private var stereoDisparity: Float = 0f
@@ -182,8 +188,10 @@ class AstraPlayerEngine(
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
             .setDataSourceFactory(dataSourceFactory)
 
+        val selector = DefaultTrackSelector(appContext)
+        trackSelector = selector
         val player = ExoPlayer.Builder(appContext, renderersFactory)
-            .setTrackSelector(trackSelector)
+            .setTrackSelector(selector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
@@ -196,11 +204,20 @@ class AstraPlayerEngine(
         exoPlayer = player
 
         ensureSurfaceCreated()
-        boundSurface?.let { player.setVideoSurface(it) }
+        attachVideoOutputToPlayer(player)
     }
 
     private fun ensureSurfaceCreated() {
-        if (surfaceRenderTexture != null && surfaceRenderTexture?.valid == true && boundSurface != null) {
+        val existingSrt = surfaceRenderTexture
+        val existingSurface = boundSurface
+        if (existingSrt != null && existingSrt.valid && existingSurface != null && existingSurface.isValid) {
+            if (boundSurfaceHolder == null) {
+                boundSurfaceHolder = SurfaceRenderHolder(
+                    surface = existingSurface,
+                    initialWidth = lastVideoWidth.coerceAtLeast(1920),
+                    initialHeight = lastVideoHeight.coerceAtLeast(1080),
+                )
+            }
             return
         }
         val srt = SurfaceRenderTexture().apply { toGlobal() }
@@ -208,9 +225,28 @@ class AstraPlayerEngine(
             val surf = srt.acquireSurface()
             surfaceRenderTexture = srt
             boundSurface = surf
-            exoPlayer?.setVideoSurface(surf)
+            boundSurfaceHolder = surf?.let {
+                SurfaceRenderHolder(
+                    surface = it,
+                    initialWidth = lastVideoWidth.coerceAtLeast(1920),
+                    initialHeight = lastVideoHeight.coerceAtLeast(1080),
+                )
+            }
+            exoPlayer?.let { attachVideoOutputToPlayer(it) }
         } else {
             Log.e(TAG, "SurfaceRenderTexture creation returned invalid handle")
+        }
+    }
+
+    private fun attachVideoOutputToPlayer(player: ExoPlayer) {
+        val holder = boundSurfaceHolder
+        if (holder != null) {
+            // Use SurfaceHolder instead of raw setVideoSurface(Surface) so ExoPlayer sends a
+            // positive SurfaceInfo(width, height) rather than Size.UNKNOWN (-1, -1); Media3's
+            // VideoFrameProcessor/FinalShaderProgramWrapper otherwise drops every GL-effect frame.
+            player.setVideoSurfaceHolder(holder)
+        } else {
+            boundSurface?.let { player.setVideoSurface(it) }
         }
     }
 
@@ -397,29 +433,21 @@ class AstraPlayerEngine(
         val pos = if (wasActive) player.currentPosition.coerceAtLeast(0L) else 0L
         val playWhenReady = player.playWhenReady
 
-        if (enabled) {
-            player.setVideoEffects(listOf(sharpenGlEffect))
-            if (wasActive && resumeUri != null) {
-                val item = MediaItem.Builder().setUri(Uri.parse(resumeUri)).build()
-                player.stop()
-                player.setMediaItem(item, pos)
-                player.prepare()
-                player.playWhenReady = playWhenReady
-            }
-        } else {
-            // Re-create ExoPlayer without calling setVideoEffects so MediaCodec returns to pure
-            // zero-copy passthrough (calling setVideoEffects(emptyList()) keeps VideoFrameProcessor active).
-            runCatching {
-                player.removeListener(playerListener)
-                player.setVideoSurface(null)
-                player.release()
-            }
-            exoPlayer = null
-            ensureInitialized()
-            if (wasActive && resumeUri != null) {
-                openMedia(resumeUri, startPositionMs = pos)
-                exoPlayer?.playWhenReady = playWhenReady
-            }
+        // Re-create ExoPlayer on every GL-effect toggle so MediaCodecVideoRenderer starts with a
+        // fresh VideoSink state (zero-copy passthrough when disabled; VideoFrameProcessor with
+        // positive SurfaceRenderHolder dimensions BEFORE prepare() when enabled).
+        runCatching {
+            player.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+            player.removeListener(playerListener)
+            boundSurfaceHolder?.let { player.clearVideoSurfaceHolder(it) } ?: player.setVideoSurface(null)
+            player.release()
+        }
+        exoPlayer = null
+        trackSelector = null
+        ensureInitialized()
+        if (wasActive && resumeUri != null) {
+            openMedia(resumeUri, startPositionMs = pos, titleHint = activeTitleHint)
+            exoPlayer?.playWhenReady = playWhenReady
         }
     }
 
@@ -434,10 +462,17 @@ class AstraPlayerEngine(
 
     fun isUsingMvHevcBackend(): Boolean = activeBackend == ActiveBackend.CYPRESS_MV_HEVC
 
-    fun openMedia(uriString: String, startPositionMs: Long = 0L, preferMvHevc: Boolean = false) {
+    fun openMedia(
+        uriString: String,
+        startPositionMs: Long = 0L,
+        preferMvHevc: Boolean = false,
+        titleHint: String? = null,
+    ) {
+        val resolvedTitleHint = titleHint ?: uriString
         activeUriString = uriString
+        activeTitleHint = resolvedTitleHint
         cypressFallbackAttempted = false
-        spatialAudioBridge.updateMediaContext(channelCount = 2, titleOrUri = uriString)
+        spatialAudioBridge.updateMediaContext(channelCount = 2, titleOrUri = resolvedTitleHint)
         cancelScrubbingState()
         onEmbeddedCueText(null)
         if (preferMvHevc) {
@@ -862,8 +897,13 @@ class AstraPlayerEngine(
         runCatching { localHttpProxy.close() }
         runCatching { exoPlayer?.clearVideoFrameMetadataListener(videoFrameMetadataListener) }
         runCatching { exoPlayer?.removeListener(playerListener) }
+        runCatching {
+            boundSurfaceHolder?.let { exoPlayer?.clearVideoSurfaceHolder(it) }
+        }
         runCatching { exoPlayer?.release() }
         exoPlayer = null
+        trackSelector = null
+        boundSurfaceHolder = null
         boundSurface = null
         surfaceRenderTexture = null
         activeMesh = null
@@ -1044,6 +1084,7 @@ class AstraPlayerEngine(
                 lastVideoWidth = videoSize.width
                 lastVideoHeight = videoSize.height
                 lastPixelRatio = videoSize.pixelWidthHeightRatio
+                boundSurfaceHolder?.updateFrameSize(videoSize.width, videoSize.height)
                 onVideoFormatReady(lastVideoWidth, lastVideoHeight, lastPixelRatio, lastMedia3StereoMode)
             }
         }
@@ -1124,7 +1165,7 @@ class AstraPlayerEngine(
             if (selectedAudio != null) {
                 spatialAudioBridge.updateMediaContext(
                     channelCount = selectedAudio.channelCount.coerceAtLeast(1),
-                    titleOrUri = activeUriString.orEmpty(),
+                    titleOrUri = activeTitleHint ?: activeUriString.orEmpty(),
                 )
             }
             onTracksUpdated(audioList, embeddedSubs)
@@ -1151,6 +1192,66 @@ class AstraPlayerEngine(
             Log.e(TAG, "ExoPlayer error (${error.errorCodeName}): $detail", error)
             onStateChanged(EnginePlaybackState.ERROR, "${error.errorCodeName}: $detail")
         }
+    }
+
+    /**
+     * Lightweight [SurfaceHolder] adapter over PICO's off-screen [SurfaceRenderTexture] Surface.
+     * Exposes explicit positive frame bounds so Media3 [androidx.media3.effect.FinalShaderProgramWrapper]
+     * receives a valid `SurfaceInfo(width, height)` when video effects are enabled, rather than
+     * `Size.UNKNOWN (-1, -1)` from `ExoPlayer.setVideoSurface`.
+     */
+    private class SurfaceRenderHolder(
+        private val surface: Surface,
+        initialWidth: Int,
+        initialHeight: Int,
+    ) : SurfaceHolder {
+        private val callbacks = java.util.concurrent.CopyOnWriteArrayList<SurfaceHolder.Callback>()
+        private val frame = Rect(0, 0, initialWidth.coerceAtLeast(1), initialHeight.coerceAtLeast(1))
+
+        fun updateFrameSize(width: Int, height: Int) {
+            val w = width.coerceAtLeast(1)
+            val h = height.coerceAtLeast(1)
+            synchronized(frame) {
+                if (frame.width() == w && frame.height() == h) return
+                frame.set(0, 0, w, h)
+            }
+            for (cb in callbacks) {
+                cb.surfaceChanged(this, PixelFormat.RGBA_8888, w, h)
+            }
+        }
+
+        override fun addCallback(callback: SurfaceHolder.Callback) {
+            callbacks.addIfAbsent(callback)
+        }
+
+        override fun removeCallback(callback: SurfaceHolder.Callback) {
+            callbacks.remove(callback)
+        }
+
+        override fun isCreating(): Boolean = false
+
+        @Deprecated("Deprecated in Java")
+        override fun setType(type: Int) {}
+
+        override fun setFixedSize(width: Int, height: Int) {
+            updateFrameSize(width, height)
+        }
+
+        override fun setSizeFromLayout() {}
+
+        override fun setFormat(format: Int) {}
+
+        override fun setKeepScreenOn(screenOn: Boolean) {}
+
+        override fun lockCanvas(): Canvas? = null
+
+        override fun lockCanvas(dirty: Rect?): Canvas? = null
+
+        override fun unlockCanvasAndPost(canvas: Canvas?) {}
+
+        override fun getSurfaceFrame(): Rect = synchronized(frame) { Rect(frame) }
+
+        override fun getSurface(): Surface = surface
     }
 
     companion object {

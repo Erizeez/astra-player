@@ -115,7 +115,7 @@ class DevicePlaybackIntegrationTest {
                 },
                 onEmbeddedCueText = {},
             )
-            engine.openMedia(uriString, startPositionMs = 0L)
+            engine.openMedia(uriString, startPositionMs = 0L, titleHint = fileName)
             engine.attachVideoToEntity(testEntity, vrSpec)
         }
 
@@ -343,6 +343,105 @@ class DevicePlaybackIntegrationTest {
                 backdrops.values.forEach { it.destroy() }
                 shells.opaqueShell.destroy()
                 shells.transparentShell.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun testSharpenToggleRendersFramesAndScrollMemoryPersistsOnDevice() {
+        val uriString = resolveMediaStoreOrFileUri("Astra_Case3_DetailChart_Sharpen.mp4")
+        val uri8k = resolveMediaStoreOrFileUri("Astra_8K_VR180_SBS_Scenic_30fps.mp4")
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        val controller = AstraApp.controller
+
+        val firstFrameLatch = CountDownLatch(1)
+        val afterSharpenOnLatch = CountDownLatch(1)
+        val afterSharpenOffLatch = CountDownLatch(1)
+        val after8kSharpenLatch = CountDownLatch(1)
+        val stage = java.util.concurrent.atomic.AtomicInteger(0)
+        val errorRef = AtomicReference<String?>(null)
+        lateinit var engine: AstraPlayerEngine
+        lateinit var entity: Entity
+
+        inst.runOnMainSync {
+            controller.saveScrollPosition(
+                com.astra.player.player.LibraryScrollMemory.directoryScopeKey("smb://demo/Movies"),
+                firstVisibleItemIndex = 18,
+                firstVisibleItemScrollOffset = 64,
+            )
+            val saved = controller.getSavedScrollPosition(
+                com.astra.player.player.LibraryScrollMemory.directoryScopeKey("smb://demo/Movies/"),
+                itemCount = 30,
+            )
+            assertEquals(18, saved.firstVisibleItemIndex)
+            assertEquals(64, saved.firstVisibleItemScrollOffset)
+
+            entity = Entity().apply { setName("AstraSharpenVerifyEntity") }
+            engine = AstraPlayerEngine(
+                context = ctx,
+                vfsRegistry = controller.vfsRegistry,
+                onStateChanged = { state, err ->
+                    if (state == EnginePlaybackState.ERROR) {
+                        errorRef.compareAndSet(null, err ?: "unknown error")
+                        firstFrameLatch.countDown()
+                        afterSharpenOnLatch.countDown()
+                        afterSharpenOffLatch.countDown()
+                        after8kSharpenLatch.countDown()
+                    }
+                },
+                onVideoFormatReady = { _, _, _, _ -> },
+                onTracksUpdated = { _, _ -> },
+                onEmbeddedCueText = {},
+                onFirstFrameRendered = {
+                    when (stage.get()) {
+                        0 -> firstFrameLatch.countDown()
+                        1 -> afterSharpenOnLatch.countDown()
+                        2 -> afterSharpenOffLatch.countDown()
+                        3 -> after8kSharpenLatch.countDown()
+                    }
+                },
+            )
+            engine.openMedia(uriString, startPositionMs = 0L)
+            engine.attachVideoToEntity(entity, VrFormatSpec.FLAT_2D)
+        }
+
+        try {
+            assertTrue("Initial frame timed out", firstFrameLatch.await(15, TimeUnit.SECONDS))
+            assertNull("Initial playback error: ${errorRef.get()}", errorRef.get())
+
+            // Toggle sharpen ON: FinalShaderProgramWrapper MUST receive valid SurfaceHolder bounds and render frames
+            stage.set(1)
+            inst.runOnMainSync {
+                engine.setVideoEnhanceConfig(enabled = true, strength = 0.65f, stereoLayout = StereoLayout.MONO)
+            }
+            assertTrue("Sharpen ON failed to render frame (Output surface and size missing?)", afterSharpenOnLatch.await(15, TimeUnit.SECONDS))
+            Thread.sleep(600L)
+            assertNull("Sharpen ON playback error: ${errorRef.get()}", errorRef.get())
+
+            // Toggle sharpen OFF: returns to zero-copy passthrough cleanly
+            stage.set(2)
+            inst.runOnMainSync {
+                engine.setVideoEnhanceConfig(enabled = false, strength = 0.65f, stereoLayout = StereoLayout.MONO)
+            }
+            assertTrue("Sharpen OFF failed to render frame", afterSharpenOffLatch.await(15, TimeUnit.SECONDS))
+            assertNull("Sharpen OFF playback error: ${errorRef.get()}", errorRef.get())
+
+            // Open 8K VR180 SBS with sharpen ON
+            stage.set(3)
+            inst.runOnMainSync {
+                engine.setVideoEnhanceConfig(enabled = true, strength = 0.55f, stereoLayout = StereoLayout.SBS_LR)
+                engine.openMedia(uri8k, startPositionMs = 0L)
+                engine.attachVideoToEntity(entity, VrFormatSpec(VideoProjection.EQUIRECT_180, StereoLayout.SBS_LR))
+            }
+            assertTrue("8K VR180 with sharpen ON failed to render frame", after8kSharpenLatch.await(20, TimeUnit.SECONDS))
+            assertNull("8K sharpen playback error: ${errorRef.get()}", errorRef.get())
+        } finally {
+            inst.runOnMainSync {
+                engine.detachVideoFromEntity(entity)
+                engine.stop()
+                engine.release()
+                entity.destroy()
             }
         }
     }
