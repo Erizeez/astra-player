@@ -28,30 +28,46 @@ class VideoEnhanceAndAudioTest {
     }
 
     @Test
-    fun `spatial audio resolves object, ambisonics, and off safely`() {
+    fun `spatial audio preserves stereo separation and resolves surround vs ambisonics safely`() {
         val off = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.OFF, 2, "movie.mp4")
         assertFalse(off.enabled)
-        assertEquals(SpatialAudioMode.OBJECT, off.sdkMode)
+        assertEquals(SpatialAudioMode.CHANNEL, off.sdkMode)
         assertFalse(off.isAmbisonic)
 
-        val obj = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.AUTO, 6, "Demo_5.1.mp4")
-        assertTrue(obj.enabled)
-        assertEquals(SpatialAudioMode.OBJECT, obj.sdkMode)
-        assertFalse(obj.isAmbisonic)
+        // Stereo & binaural VR videos must use native CHANNEL (never OBJECT mono downmix)
+        val autoStereoVr = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.AUTO, 2, "VR180_SBS_Binaural.mp4")
+        assertFalse(autoStereoVr.enabled)
+        assertEquals(SpatialAudioMode.CHANNEL, autoStereoVr.sdkMode)
+        assertFalse(autoStereoVr.isAmbisonic)
 
+        // 5.1/7.1 multichannel uses AMBIENT (non-ambisonic) rather than OBJECT mono downmix
+        val surroundAuto = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.AUTO, 6, "Demo_5.1.mp4")
+        assertTrue(surroundAuto.enabled)
+        assertEquals(SpatialAudioMode.AMBIENT, surroundAuto.sdkMode)
+        assertFalse(surroundAuto.isAmbisonic)
+
+        // 4ch+ Ambisonics uses head-tracked AMBIENT + isAmbisonic=true
         val autoAmbi = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.AUTO, 4, "VR360_Ambisonics_FOA.mp4")
         assertTrue(autoAmbi.enabled)
         assertEquals(SpatialAudioMode.AMBIENT, autoAmbi.sdkMode)
         assertTrue(autoAmbi.isAmbisonic)
 
+        // Explicit OBJECT works when user opts in, with downmix warning on multichannel
+        val explicitObj = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.OBJECT, 2, "cinema.mp4")
+        assertTrue(explicitObj.enabled)
+        assertEquals(SpatialAudioMode.OBJECT, explicitObj.sdkMode)
+        assertNotNull(explicitObj.fallbackReason)
+
+        // Low-channel Ambisonics falls back cleanly to CHANNEL (keeping stereo separation)
         val forcedAmbiLowCh = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.AMBISONICS, 2, "stereo.mp4")
-        assertTrue(forcedAmbiLowCh.enabled)
-        assertEquals(SpatialAudioMode.OBJECT, forcedAmbiLowCh.sdkMode)
+        assertFalse(forcedAmbiLowCh.enabled)
+        assertEquals(SpatialAudioMode.CHANNEL, forcedAmbiLowCh.sdkMode)
         assertFalse(forcedAmbiLowCh.isAmbisonic)
         assertNotNull(forcedAmbiLowCh.fallbackReason)
 
         val forcedAmbiOk = SpatialAudioBridge.resolveSdkConfig(AstraSpatialAudioMode.AMBISONICS, 4, "ambi.mp4")
         assertTrue(forcedAmbiOk.isAmbisonic)
+        assertEquals(SpatialAudioMode.AMBIENT, forcedAmbiOk.sdkMode)
         assertNull(forcedAmbiOk.fallbackReason)
     }
 

@@ -381,7 +381,14 @@ class PlayerController(context: Context) {
             rebindActiveVideoEntity()
         },
         onTracksUpdated = { audio, embeddedSubs ->
-            _uiState.update { it.copy(audioTracks = audio, embeddedSubtitles = embeddedSubs) }
+            val audioCfg = engine.getSpatialAudioResolvedConfig()
+            _uiState.update {
+                it.copy(
+                    audioTracks = audio,
+                    embeddedSubtitles = embeddedSubs,
+                    spatialAudioFallbackHint = audioCfg.fallbackReason,
+                )
+            }
             val active = _uiState.value.activeSubtitle
             if (!userSelectedSubtitleInSession && active == null && embeddedSubs.isNotEmpty()) {
                 selectSubtitle(embeddedSubs.first(), isUserSelection = false)
