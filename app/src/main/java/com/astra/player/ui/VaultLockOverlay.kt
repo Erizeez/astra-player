@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -256,6 +259,72 @@ fun VaultPinSetupSheet(
         else -> "请再次输入 $selectedLength 位数字密码进行确认"
     }
 
+    val submitCurrentPinInput: () -> Unit = {
+        val next = pinInput
+        if (!isLockedOut && next.length == activePinLength) {
+            pinInput = ""
+            when (stage) {
+                PinSetupStage.VERIFY_CURRENT -> {
+                    when (val res = if (mode == VaultPinDialogMode.DISABLE) onDisableVault(next) else onVerifyCurrent(next)) {
+                        is VaultSecurityStore.VerifyResult.Success -> {
+                            if (mode == VaultPinDialogMode.DISABLE) {
+                                onDismiss()
+                            } else {
+                                verifiedCurrentPin = next
+                                stage = PinSetupStage.ENTER_NEW
+                            }
+                        }
+                        is VaultSecurityStore.VerifyResult.LockedOut -> {
+                            lockoutRemainingMs = res.remainingMs
+                        }
+                        is VaultSecurityStore.VerifyResult.WrongPin -> {
+                            if (res.lockoutMs > 0L) {
+                                lockoutRemainingMs = res.lockoutMs
+                            } else {
+                                errorText = "原密码错误，请重试"
+                            }
+                        }
+                        else -> errorText = "校验失败"
+                    }
+                }
+
+                PinSetupStage.ENTER_NEW -> {
+                    firstNewPin = next
+                    stage = PinSetupStage.CONFIRM_NEW
+                }
+
+                PinSetupStage.CONFIRM_NEW -> {
+                    if (next != firstNewPin) {
+                        firstNewPin = ""
+                        stage = PinSetupStage.ENTER_NEW
+                        errorText = "两次输入不一致，请重新设置"
+                    } else if (mode == VaultPinDialogMode.ENABLE) {
+                        if (onEnableNewPin(next)) {
+                            onDismiss()
+                        } else {
+                            errorText = "设置失败，请重试"
+                            stage = PinSetupStage.ENTER_NEW
+                        }
+                    } else {
+                        when (onChangePin(verifiedCurrentPin, next)) {
+                            is VaultSecurityStore.VerifyResult.Success -> onDismiss()
+                            else -> {
+                                errorText = "修改密码失败，请重试"
+                                stage = PinSetupStage.ENTER_NEW
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val confirmLabel = when {
+        stage == PinSetupStage.VERIFY_CURRENT && mode == VaultPinDialogMode.DISABLE -> "确认关闭"
+        stage == PinSetupStage.CONFIRM_NEW -> "确认设置"
+        else -> "下一步"
+    }
+
     Sheet(
         modifier = Modifier.width(460.dp),
         onDismissRequest = onDismiss,
@@ -272,20 +341,30 @@ fun VaultPinSetupSheet(
         bottom = {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
                     onClick = onDismiss,
                     size = ButtonDefaults.Regular,
                     colors = AstraButtonStyles.secondaryButtonColors(),
                 ) { Text("取消") }
+                Button(
+                    onClick = submitCurrentPinInput,
+                    enabled = !isLockedOut && pinInput.length == activePinLength,
+                    size = ButtonDefaults.Regular,
+                    colors = AstraButtonStyles.primaryButtonColors(),
+                ) { Text(confirmLabel) }
             }
         },
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 390.dp)
+                .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (stage == PinSetupStage.ENTER_NEW) {
                 val segSize = SegmentControlDefaults.Small
@@ -339,66 +418,7 @@ fun VaultPinSetupSheet(
                 onDigit = { digit ->
                     if (isLockedOut || pinInput.length >= activePinLength) return@SpatialPinPad
                     errorText = null
-                    val next = pinInput + digit
-                    if (next.length < activePinLength) {
-                        pinInput = next
-                        return@SpatialPinPad
-                    }
-
-                    pinInput = ""
-                    when (stage) {
-                        PinSetupStage.VERIFY_CURRENT -> {
-                            when (val res = if (mode == VaultPinDialogMode.DISABLE) onDisableVault(next) else onVerifyCurrent(next)) {
-                                is VaultSecurityStore.VerifyResult.Success -> {
-                                    if (mode == VaultPinDialogMode.DISABLE) {
-                                        onDismiss()
-                                    } else {
-                                        verifiedCurrentPin = next
-                                        stage = PinSetupStage.ENTER_NEW
-                                    }
-                                }
-                                is VaultSecurityStore.VerifyResult.LockedOut -> {
-                                    lockoutRemainingMs = res.remainingMs
-                                }
-                                is VaultSecurityStore.VerifyResult.WrongPin -> {
-                                    if (res.lockoutMs > 0L) {
-                                        lockoutRemainingMs = res.lockoutMs
-                                    } else {
-                                        errorText = "原密码错误，请重试"
-                                    }
-                                }
-                                else -> errorText = "校验失败"
-                            }
-                        }
-
-                        PinSetupStage.ENTER_NEW -> {
-                            firstNewPin = next
-                            stage = PinSetupStage.CONFIRM_NEW
-                        }
-
-                        PinSetupStage.CONFIRM_NEW -> {
-                            if (next != firstNewPin) {
-                                firstNewPin = ""
-                                stage = PinSetupStage.ENTER_NEW
-                                errorText = "两次输入不一致，请重新设置"
-                            } else if (mode == VaultPinDialogMode.ENABLE) {
-                                if (onEnableNewPin(next)) {
-                                    onDismiss()
-                                } else {
-                                    errorText = "设置失败，请重试"
-                                    stage = PinSetupStage.ENTER_NEW
-                                }
-                            } else {
-                                when (onChangePin(verifiedCurrentPin, next)) {
-                                    is VaultSecurityStore.VerifyResult.Success -> onDismiss()
-                                    else -> {
-                                        errorText = "修改密码失败，请重试"
-                                        stage = PinSetupStage.ENTER_NEW
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    pinInput += digit
                 },
                 onBackspace = {
                     if (pinInput.isNotEmpty()) pinInput = pinInput.dropLast(1)
