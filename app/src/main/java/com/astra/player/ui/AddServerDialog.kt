@@ -144,7 +144,7 @@ fun AddServerOverlay(
     }
 
     Sheet(
-        modifier = Modifier.width(if (showLanDiscoveryColumn) 860.dp else 560.dp),
+        modifier = Modifier.width(if (showLanDiscoveryColumn) 1020.dp else 600.dp),
         onDismissRequest = onDismiss,
         leadingAction = {
             IconButton(
@@ -216,17 +216,17 @@ fun AddServerOverlay(
 
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 370.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
                 verticalAlignment = Alignment.Top,
             ) {
                 // Left pane (for SMB/DLNA creation): LAN auto-discovery results in an independent scrollable pane
                 if (showLanDiscoveryColumn) {
                     Column(
                         modifier = Modifier
-                            .weight(0.92f)
+                            .weight(1.05f)
                             .clip(RoundedCornerShape(14.dp))
                             .background(PicoTheme.colorScheme.fillTertiary.copy(alpha = 0.45f))
-                            .padding(12.dp),
+                            .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
@@ -334,7 +334,7 @@ fun AddServerOverlay(
                 // Right pane (or full width for edit / WebDAV): manual connection form always pinned at top
                 Column(
                     modifier = Modifier
-                        .weight(1.48f)
+                        .weight(1.30f)
                         .heightIn(max = 365.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
