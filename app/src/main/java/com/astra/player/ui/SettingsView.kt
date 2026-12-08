@@ -84,11 +84,6 @@ fun ColumnScope.SettingsView(
         titleAlignment = TitleAlignment.Center,
         title = { Text("设置", fontWeight = FontWeight.Bold) },
         trailingActions = {
-            Button(
-                onClick = { controller.openOnboardingReplay() },
-                size = ButtonDefaults.Small,
-                colors = AstraButtonStyles.secondaryButtonColors(),
-            ) { Text("特性引导") }
             QueueTitleBarButton(remaining = queueRemaining, onClick = onOpenQueueSheet)
         },
     )
