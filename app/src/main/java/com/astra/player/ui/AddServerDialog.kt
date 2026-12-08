@@ -2,11 +2,13 @@ package com.astra.player.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -27,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
@@ -45,10 +48,10 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.CircularProgressDefaults
 import com.pico.spatial.ui.design.CircularProgressIndicator
+import com.pico.spatial.ui.design.HorizontalDivider
 import com.pico.spatial.ui.design.Icon
 import com.pico.spatial.ui.design.IconButton
 import com.pico.spatial.ui.design.IconButtonDefaults
-import com.pico.spatial.ui.design.ListItem
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.SegmentControl
 import com.pico.spatial.ui.design.SegmentControlDefaults
@@ -60,6 +63,9 @@ import com.pico.spatial.ui.design.containerCornerRadius
 import com.pico.spatial.ui.design.itemContentPadding
 import com.pico.spatial.ui.design.textStyle
 import com.pico.spatial.ui.design.windows.Sheet
+import com.pico.spatial.ui.foundation.material.backgroundMaterial
+import com.pico.spatial.ui.platform.Material
+import com.pico.spatial.ui.platform.MaterialHighlight
 
 @Composable
 fun AddServerOverlay(
@@ -143,55 +149,56 @@ fun AddServerOverlay(
         }
     }
 
-    Sheet(
-        modifier = Modifier.width(if (showLanDiscoveryColumn) 1020.dp else 600.dp),
-        onDismissRequest = onDismiss,
-        leadingAction = {
-            IconButton(
+    // Custom spatial overlay instead of Sheet(...) because SheetDefaults.getMaxWidth() caps width to ~560dp
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.48f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
                 onClick = onDismiss,
-                size = IconButtonDefaults.Small,
-                colors = AstraButtonStyles.toolbarIconColors(),
-            ) {
-                Icon(painterResource(R.drawable.ic_astra_close), "关闭", Modifier.size(18.dp))
-            }
-        },
-        title = { Text(if (editingServer != null) "编辑视频源" else "添加视频源") },
-        bottom = {
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(if (showLanDiscoveryColumn) 1040.dp else 580.dp)
+                .heightIn(max = 640.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .backgroundMaterial(
+                    enable = true,
+                    style = Material.Regular,
+                    highlight = MaterialHighlight.Automatic,
+                )
+                .background(PicoTheme.colorScheme.fillPrimary.copy(alpha = 0.88f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (editingServer != null && onDelete != null) {
-                    Button(
-                        onClick = { onDelete(editingServer.id) },
-                        size = ButtonDefaults.Regular,
-                        colors = AstraButtonStyles.destructiveButtonColors(),
-                    ) { Text("删除") }
-                } else {
-                    Spacer(Modifier.width(1.dp))
+                IconButton(
+                    onClick = onDismiss,
+                    size = IconButtonDefaults.Small,
+                    colors = AstraButtonStyles.toolbarIconColors(),
+                ) {
+                    Icon(painterResource(R.drawable.ic_astra_close), "关闭", Modifier.size(18.dp))
                 }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(
-                        onClick = onDismiss,
-                        size = ButtonDefaults.Regular,
-                        colors = AstraButtonStyles.secondaryButtonColors(),
-                    ) { Text("取消") }
-                    Button(
-                        onClick = submitForm,
-                        size = ButtonDefaults.Regular,
-                        colors = AstraButtonStyles.primaryButtonColors(),
-                    ) { Text(if (editingServer != null) "确认保存" else "保存并连接") }
-                }
+                Text(
+                    text = if (editingServer != null) "编辑视频源" else "添加视频源",
+                    style = PicoTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.size(36.dp))
             }
-        },
-    ) {
-        // Bound total sheet body height so the top header and bottom Save/Cancel bar NEVER clip off-screen
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
             val segSize = SegmentControlDefaults.Regular
             SegmentControl(
                 modifier = Modifier.fillMaxWidth().height(segSize.height),
@@ -285,46 +292,76 @@ fun AddServerOverlay(
                                 discoveredServers.forEach { discovered ->
                                     val isApplied = host.trim() == discovered.host &&
                                         portText.toIntOrNull() == discovered.port
-                                    ListItem(
-                                        modifier = Modifier.fillMaxWidth().clickable {
-                                            if (discovered.protocol == SourceProtocol.DLNA) {
-                                                onSave(discovered)
-                                            } else {
-                                                name = discovered.name
-                                                host = discovered.host
-                                                portText = discovered.port.toString()
-                                                if (discovered.shareName.isNotBlank()) shareName = discovered.shareName
-                                                if (discovered.basePath.isNotBlank()) basePath = discovered.basePath
-                                                errorMsg = null
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                if (isApplied) {
+                                                    PicoTheme.colorScheme.interaction.copy(alpha = 0.14f)
+                                                } else {
+                                                    PicoTheme.colorScheme.fillSecondary.copy(alpha = 0.35f)
+                                                }
+                                            )
+                                            .clickable {
+                                                if (discovered.protocol == SourceProtocol.DLNA) {
+                                                    onSave(discovered)
+                                                } else {
+                                                    name = discovered.name
+                                                    host = discovered.host
+                                                    portText = discovered.port.toString()
+                                                    if (discovered.shareName.isNotBlank()) shareName = discovered.shareName
+                                                    if (discovered.basePath.isNotBlank()) basePath = discovered.basePath
+                                                    errorMsg = null
+                                                }
                                             }
-                                        },
-                                        leadingContent = {
-                                            Icon(
-                                                painterResource(
-                                                    if (discovered.protocol == SourceProtocol.SMB) R.drawable.ic_astra_nas
-                                                    else R.drawable.ic_astra_cast
-                                                ),
-                                                null,
-                                                Modifier.size(18.dp),
-                                            )
-                                        },
-                                        headlineContent = {
-                                            Text(discovered.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        },
-                                        supportingContent = {
-                                            Text("${discovered.host}:${discovered.port}", maxLines = 1)
-                                        },
-                                        trailingContent = {
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            painterResource(
+                                                if (discovered.protocol == SourceProtocol.SMB) R.drawable.ic_astra_nas
+                                                else R.drawable.ic_astra_cast
+                                            ),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = if (isApplied) {
+                                                PicoTheme.colorScheme.interaction
+                                            } else {
+                                                PicoTheme.colorScheme.labelPrimary
+                                            },
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                                        ) {
                                             Text(
-                                                text = when {
-                                                    discovered.protocol == SourceProtocol.DLNA -> "添加"
-                                                    isApplied -> "已填入"
-                                                    else -> "填入"
-                                                },
-                                                color = PicoTheme.colorScheme.interaction,
+                                                text = discovered.name,
+                                                style = PicoTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
-                                        },
-                                    )
+                                            Text(
+                                                text = "${discovered.host}:${discovered.port}",
+                                                style = PicoTheme.typography.labelSmall,
+                                                color = PicoTheme.colorScheme.labelSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Text(
+                                            text = when {
+                                                discovered.protocol == SourceProtocol.DLNA -> "添加"
+                                                isApplied -> "已填入"
+                                                else -> "填入"
+                                            },
+                                            style = PicoTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = PicoTheme.colorScheme.interaction,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -502,6 +539,37 @@ fun AddServerOverlay(
                     if (errorMsg != null) {
                         Text(errorMsg!!, style = PicoTheme.typography.bodySmall, color = PicoTheme.colorScheme.error)
                     }
+                }
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (editingServer != null && onDelete != null) {
+                    Button(
+                        onClick = { onDelete(editingServer.id) },
+                        size = ButtonDefaults.Regular,
+                        colors = AstraButtonStyles.destructiveButtonColors(),
+                    ) { Text("删除") }
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = onDismiss,
+                        size = ButtonDefaults.Regular,
+                        colors = AstraButtonStyles.secondaryButtonColors(),
+                    ) { Text("取消") }
+                    Button(
+                        onClick = submitForm,
+                        size = ButtonDefaults.Regular,
+                        colors = AstraButtonStyles.primaryButtonColors(),
+                    ) { Text(if (editingServer != null) "确认保存" else "保存并连接") }
                 }
             }
         }
