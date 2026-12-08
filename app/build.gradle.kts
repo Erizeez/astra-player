@@ -1,8 +1,38 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.compose.compiler)
 }
+
+val signingPropsFile = rootProject.file("signing.properties")
+val signingProps = Properties().apply {
+    if (signingPropsFile.isFile) {
+        signingPropsFile.inputStream().use { load(it) }
+    }
+}
+
+val envKeystorePath = System.getenv("ASTRA_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val envKeystorePassword = System.getenv("ASTRA_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val envKeyAlias = System.getenv("ASTRA_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val envKeyPassword = System.getenv("ASTRA_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+
+val resolvedStorePath = envKeystorePath ?: signingProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+val resolvedStorePassword = envKeystorePassword ?: signingProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+val resolvedKeyAlias = envKeyAlias ?: signingProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+val resolvedKeyPassword = envKeyPassword ?: signingProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+
+val hasReleaseSigning = resolvedStorePath != null &&
+    resolvedStorePassword != null &&
+    resolvedKeyAlias != null &&
+    resolvedKeyPassword != null
+
+val appVersionCode = providers.gradleProperty("versionCode")
+    .map { it.toInt() }
+    .getOrElse(1)
+val appVersionName = providers.gradleProperty("versionName")
+    .getOrElse("0.1.0")
 
 android {
     namespace = "com.astra.player"
@@ -12,15 +42,30 @@ android {
         applicationId = "com.eriz.astraplayer"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                val storePath = resolvedStorePath!!
+                storeFile = rootProject.file(storePath).takeIf { it.exists() } ?: file(storePath)
+                storePassword = resolvedStorePassword
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -66,8 +111,9 @@ dependencies {
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.appcompat)
 
-    // Media3 ExoPlayer (hardware MediaCodec + optional software audio decoder extensions)
+    // Media3 ExoPlayer (hardware MediaCodec + optional GL sharpening + software audio decoder)
     implementation(libs.media3.exoplayer)
+    implementation(libs.media3.effect)
     implementation(libs.media3.datasource)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.common)

@@ -1,0 +1,189 @@
+name: Build & Publish APK Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-apk:
+    name: Build & Publish APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            IS_PRE="$INPUT_PRERELEASE"
+          else
+            TAG="$REF_NAME"
+            if [[ "$TAG" == *"-"* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+          fi
+
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
+            if [ "$VERSION_CODE" -lt 1 ]; then
+              VERSION_CODE=1
+            fi
+          else
+            VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK licenses accepted
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+
+      - name: Detect signing secrets
+        id: sign
+        env:
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD != '' }}
+          HAS_ALIAS: ${{ secrets.KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_KEYSTORE" = "true" ] && [ "$HAS_STORE_PASS" = "true" ] && [ "$HAS_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode release keystore
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Run unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build signed Release APK
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          ASTRA_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ASTRA_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ASTRA_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ASTRA_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          ./gradlew :app:assembleRelease \
+            -PversionName="$APP_VERSION" \
+            -PversionCode="$APP_VERSION_CODE" \
+            --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk \
+            "dist/AstraPlayer-${APP_VERSION}-arm64-v8a-release.apk"
+
+      - name: Build fallback Debug APK (when signing secrets are not yet configured)
+        if: steps.sign.outputs.signed != 'true'
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          ./gradlew :app:assembleDebug \
+            -PversionName="$APP_VERSION" \
+            -PversionCode="$APP_VERSION_CODE" \
+            --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "dist/AstraPlayer-${APP_VERSION}-arm64-v8a-debug.apk"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Prepare Release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          IS_SIGNED: ${{ steps.sign.outputs.signed }}
+        run: |
+          cat <<EOF > "$RUNNER_TEMP/release_notes.md"
+          ## Astra Player ${RELEASE_TAG}
+
+          - **Target Platform**: PICO OS 6 (\`arm64-v8a\`, \`minSdk = 35\`)
+          - **Application ID**: \`com.eriz.astraplayer\`
+          - **Version**: \`${APP_VERSION}\` (\`versionCode = ${APP_VERSION_CODE}\`)
+          - **Audio Decoders**: AndroidX Media3 + device MediaCodec (default build, without GPLv3 FFmpeg)
+          EOF
+          if [ "$IS_SIGNED" != "true" ]; then
+            cat <<'EOF' >> "$RUNNER_TEMP/release_notes.md"
+
+          > **Note**: This release artifact is a debug-signed preview APK because repository release signing secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) are not configured yet.
+          EOF
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Astra Player ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release_notes.md
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"

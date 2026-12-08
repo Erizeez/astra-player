@@ -49,6 +49,12 @@ pico-cli app install app/build/outputs/apk/debug/app-debug.apk
 pico-cli app launch com.eriz.astraplayer
 ```
 
+### GitHub Actions 自动构建与发包
+
+- **CI 质检（`.github/workflows/ci.yml`）**：每次推送到 `main` 或发起 PR 时自动运行单元测试与 Debug APK 构建，并保留 7 天构建产物。
+- **自动发布 Release APK（`.github/workflows/release.yml`）**：推送 `v*` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发即可自动生成 GitHub Release 并附带 `SHA256SUMS.txt`。
+  - 在仓库 `Settings → Secrets and variables → Actions` 配置 `KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 后，将自动产出正式签名 Release APK；未配置时会自动回退产出可安装的 Debug 预览包。
+
 ### 可选：扩展音频软解（FFmpeg）
 
 默认构建仅依赖 **AndroidX Media3** 与设备原生 MediaCodec 硬件解码，不包含 GPLv3 依赖。`AstraPlayerEngine` 已开启 `EXTENSION_RENDERER_MODE_ON`，如需在个人自编译版本中启用更多音频格式软解，可通过以下任一方式按需接入：
