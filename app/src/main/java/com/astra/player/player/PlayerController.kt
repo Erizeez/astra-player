@@ -34,6 +34,7 @@ import com.astra.player.preview.PreviewCacheStore
 import com.astra.player.preview.PreviewQueueSummary
 import com.astra.player.preview.VideoPreviewManager
 import com.astra.player.subtitle.SubtitleManager
+import com.astra.player.astv.AstvFileHeader
 import com.astra.player.tiled.TiledDiagnosticsState
 import com.astra.player.tiled.TiledManifest
 import com.astra.player.tiled.TiledVideoEngine
@@ -1319,12 +1320,12 @@ class PlayerController(context: Context) {
             ?: file.parentUri?.trimEnd('/')?.substringAfterLast('/')
         recordFrequentDirectoryPlay(file, parentFolderName)
         val memoryDecisionSync = resolvePersistedMemorySync(file)
-        val fastDecision = if (file.isTiledManifest) {
+        val fastDecision = if (file.isTiledMedia) {
             VrFormatDecision(
                 spec = VrFormatSpec.VR180_SBS,
                 source = DetectionSource.CONTAINER_METADATA,
                 confidence = 1.0f,
-                reason = "Astra 12K/16K 动态切片清单",
+                reason = if (file.isAstv) "ASTV 原生单文件眼动分片" else "Astra 12K/16K 动态切片清单",
             )
         } else {
             memoryDecisionSync ?: vrDetector.classifyFastSync(file, parentFolderName)
@@ -1483,6 +1484,57 @@ class PlayerController(context: Context) {
                         meshRevision = if (savedDecision != null && savedDecision.spec != fastDecision.spec) it.meshRevision + 1 else it.meshRevision,
                     )
                 }
+            }
+
+            if (file.isAstv) {
+                engine.stop()
+                engine.detachActiveVideoEntity()
+                val parsed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        vfsRegistry.openRandomAccessLightweight(file.uri).use { stream ->
+                            AstvFileHeader.open(stream)
+                        }
+                    }
+                }
+                if (sessionId != openSessionId) return@launch
+                val header = parsed.getOrNull()
+                if (header == null) {
+                    val errMsg = parsed.exceptionOrNull()?.message ?: "解析 ASTV 索引头失败"
+                    _uiState.update {
+                        it.copy(
+                            playbackState = EnginePlaybackState.ERROR,
+                            playbackError = "ASTV 文件解析失败: $errMsg",
+                        )
+                    }
+                    return@launch
+                }
+                val astvSpec = VrFormatSpec(
+                    projection = header.projection,
+                    stereoLayout = header.stereoLayout,
+                )
+                val astvDecision = VrFormatDecision(
+                    spec = astvSpec,
+                    source = DetectionSource.CONTAINER_METADATA,
+                    confidence = 1.0f,
+                    reason = "ASTV ${header.sourceWidth}x${header.sourceHeight} (${header.tiles.size}T PTS-Lock)",
+                )
+                val resK = ((header.sourceWidth + 512) / 1024).coerceAtLeast(4)
+                _uiState.update {
+                    it.copy(
+                        videoWidth = header.sourceWidth,
+                        videoHeight = header.sourceHeight,
+                        vrDecision = astvDecision,
+                        vrBannerMessage = "ASTV ${resK}K 眼动热切 · ${header.tiles.size}片",
+                        meshRevision = it.meshRevision + 1,
+                    )
+                }
+                immersiveVideoEntity?.let { dome ->
+                    tiledEngine.attachStageEntities(dome, immersiveTileEntities)
+                }
+                tiledEngine.setVolume(_uiState.value.volume)
+                tiledEngine.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                tiledEngine.openAstvMedia(file.uri, header, startPositionMs = 0L)
+                return@launch
             }
 
             if (file.isTiledManifest) {

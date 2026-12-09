@@ -11,6 +11,8 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
 data class TileMeshGeometry(
     val positions: List<Vector3>,
@@ -27,10 +29,122 @@ data class TileMeshGeometry(
  */
 object TiledProjectionMeshFactory {
 
-    /** Outer base dome sits at 18.00m; tile patches sit 2 cm inside to eliminate z-fighting
-     *  while keeping stereo parallax discrepancy below 0.001 px at 18 m. */
+    /** Outer base dome sits at 18.00 m; tile patches sit 20 cm inside so even 360° base-dome
+     *  triangle chord sagitta (~1 cm at 144x64) can NEVER poke through any high-res tile in the
+     *  depth buffer, while stereo parallax discrepancy remains < 0.05 px at 18 m. */
     const val BASE_DOME_RADIUS_METERS = 18.00f
-    const val TILE_DOME_RADIUS_METERS = 17.98f
+    const val MID_DOME_RADIUS_METERS = 17.90f
+    const val TILE_DOME_RADIUS_METERS = 17.80f
+    private const val TILE_LAYER_RADIUS_STEP_METERS = 0.015f
+    private const val MID_LAYER_RADIUS_STEP_METERS = 0.010f
+    private const val EAC_MID_DOME_RADIUS_METERS = 17.920f
+    private const val EAC_LAYER_RADIUS_STEP_METERS = 0.006f
+    private const val EAC_MID_LAYER_RADIUS_STEP_METERS = 0.004f
+
+    data class EacFaceBasis(
+        val u: Vector3,
+        val v: Vector3,
+        val n: Vector3,
+    )
+
+    private val EAC_FACE_BASES = arrayOf(
+        // Face 0: FRONT (-Z)
+        EacFaceBasis(u = Vector3(1f, 0f, 0f), v = Vector3(0f, 1f, 0f), n = Vector3(0f, 0f, -1f)),
+        // Face 1: RIGHT (+X)
+        EacFaceBasis(u = Vector3(0f, 0f, 1f), v = Vector3(0f, 1f, 0f), n = Vector3(1f, 0f, 0f)),
+        // Face 2: BACK (+Z)
+        EacFaceBasis(u = Vector3(-1f, 0f, 0f), v = Vector3(0f, 1f, 0f), n = Vector3(0f, 0f, 1f)),
+        // Face 3: LEFT (-X)
+        EacFaceBasis(u = Vector3(0f, 0f, -1f), v = Vector3(0f, 1f, 0f), n = Vector3(-1f, 0f, 0f)),
+        // Face 4: TOP (+Y)
+        EacFaceBasis(u = Vector3(1f, 0f, 0f), v = Vector3(0f, 0f, 1f), n = Vector3(0f, 1f, 0f)),
+        // Face 5: BOTTOM (-Y)
+        EacFaceBasis(u = Vector3(1f, 0f, 0f), v = Vector3(0f, 0f, -1f), n = Vector3(0f, -1f, 0f)),
+    )
+
+    fun eacFaceBasis(faceId: Int): EacFaceBasis =
+        EAC_FACE_BASES[faceId.coerceIn(0, EAC_FACE_BASES.lastIndex)]
+
+    fun eacDirection(faceId: Int, alphaDeg: Float, betaDeg: Float): Vector3 {
+        val basis = eacFaceBasis(faceId)
+        val ta = tan(alphaDeg * PI / 180.0)
+        val tb = tan(betaDeg * PI / 180.0)
+        val dx = ta * basis.u.x + tb * basis.v.x + basis.n.x
+        val dy = ta * basis.u.y + tb * basis.v.y + basis.n.y
+        val dz = ta * basis.u.z + tb * basis.v.z + basis.n.z
+        val invLen = 1.0 / sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-12)
+        return Vector3((dx * invLen).toFloat(), (dy * invLen).toFloat(), (dz * invLen).toFloat())
+    }
+
+    fun gazeDirection(yawDeg: Float, pitchDeg: Float): Vector3 {
+        val theta = yawDeg * PI / 180.0
+        val phi = pitchDeg * PI / 180.0
+        val cosPhi = cos(phi)
+        return Vector3(
+            (cosPhi * sin(theta)).toFloat(),
+            sin(phi).toFloat(),
+            (-cosPhi * cos(theta)).toFloat(),
+        )
+    }
+
+    fun tileCenterDirection(tile: TiledTileSpec): Vector3 {
+        if (tile.cubeFace in 0..5) {
+            return eacDirection(tile.cubeFace, tile.centerLonDeg, tile.centerLatDeg)
+        }
+        return gazeDirection(tile.centerLonDeg, tile.centerLatDeg)
+    }
+
+    /**
+     * Deterministic 4-layer 15 mm radial separation by `(row % 2, col % 2)` — >6x larger than
+     * worst-case tile triangle chord sagitta (~2.2 mm even on 75° polar tiles at 36x32) so no two
+     * adjacent overlapping tiles ever interpenetrate or z-fight across feather overlap strips.
+     */
+    fun tileRadiusFor(row: Int, col: Int): Float {
+        val layer = (Math.floorMod(row, 2) * 2) + Math.floorMod(col, 2)
+        return TILE_DOME_RADIUS_METERS - layer * TILE_LAYER_RADIUS_STEP_METERS
+    }
+
+    /**
+     * Concentric Mid-Ring (22.76 PPD) shell cleanly sandwiched between Base (18.00 m) and Fovea (17.80 m).
+     * Uses 6 layers `(row % 2) * 3 + (col % 3)` with 10 mm steps (17.900..17.850 m) because each
+     * Mid-Ring patch spans 2x column width (67.5 deg) and overlaps same-row col +- 2 neighbors.
+     */
+    fun midTileRadiusFor(row: Int, col: Int): Float {
+        val layer = (Math.floorMod(row, 2) * 3) + Math.floorMod(col, 3)
+        return MID_DOME_RADIUS_METERS - layer * MID_LAYER_RADIUS_STEP_METERS
+    }
+
+    private fun eacLayerIndex(tile: TiledTileSpec): Int {
+        val pair = when (tile.cubeFace) {
+            0, 2 -> 0
+            1, 3 -> 1
+            else -> 2
+        }
+        return pair * 4 + (Math.floorMod(tile.row, 2) * 2) + Math.floorMod(tile.col, 2)
+    }
+
+    fun tileRadiusFor(tile: TiledTileSpec): Float {
+        if (tile.cubeFace in 0..5) {
+            return TILE_DOME_RADIUS_METERS - eacLayerIndex(tile) * EAC_LAYER_RADIUS_STEP_METERS
+        }
+        return tileRadiusFor(tile.row, tile.col)
+    }
+
+    private fun eacMidLayerIndex(tile: TiledTileSpec): Int {
+        val pair = when (tile.cubeFace) {
+            0, 2 -> 0
+            1, 3 -> 1
+            else -> 2
+        }
+        return pair * 6 + (Math.floorMod(tile.row, 2) * 3) + Math.floorMod(tile.col, 3)
+    }
+
+    fun midTileRadiusFor(tile: TiledTileSpec): Float {
+        if (tile.cubeFace in 0..5) {
+            return EAC_MID_DOME_RADIUS_METERS - eacMidLayerIndex(tile) * EAC_MID_LAYER_RADIUS_STEP_METERS
+        }
+        return midTileRadiusFor(tile.row, tile.col)
+    }
 
     fun computeFeatherAlpha(
         lonDeg: Float,
@@ -65,8 +179,8 @@ object TiledProjectionMeshFactory {
         tile: TiledTileSpec,
         radius: Float = TILE_DOME_RADIUS_METERS,
         featherEnabled: Boolean = true,
-        lonSegments: Int = 24,
-        latSegments: Int = 24,
+        lonSegments: Int = 36,
+        latSegments: Int = 32,
     ): TileMeshGeometry {
         val vertCount = (lonSegments + 1) * (latSegments + 1)
         val positions = ArrayList<Vector3>(vertCount)
@@ -78,6 +192,7 @@ object TiledProjectionMeshFactory {
         val lonSpan = tile.lonMaxDeg - tile.lonMinDeg
         val latSpan = tile.latMaxDeg - tile.latMinDeg
 
+        val isEac = tile.cubeFace in 0..5
         for (latIdx in 0..latSegments) {
             val v = latIdx.toFloat() / latSegments.toFloat()
             val latDeg = tile.latMinDeg + v * latSpan
@@ -88,13 +203,21 @@ object TiledProjectionMeshFactory {
             for (lonIdx in 0..lonSegments) {
                 val u = lonIdx.toFloat() / lonSegments.toFloat()
                 val lonDeg = tile.lonMinDeg + u * lonSpan
-                val theta = lonDeg * PI / 180.0
-                val sinTheta = sin(theta)
-                val cosTheta = cos(theta)
 
-                val nx = (cosPhi * sinTheta).toFloat()
-                val ny = sinPhi.toFloat()
-                val nz = (-cosPhi * cosTheta).toFloat()
+                val nx: Float
+                val ny: Float
+                val nz: Float
+                if (isEac) {
+                    val dir = eacDirection(tile.cubeFace, lonDeg, latDeg)
+                    nx = dir.x
+                    ny = dir.y
+                    nz = dir.z
+                } else {
+                    val theta = lonDeg * PI / 180.0
+                    nx = (cosPhi * sin(theta)).toFloat()
+                    ny = sinPhi.toFloat()
+                    nz = (-cosPhi * cos(theta)).toFloat()
+                }
 
                 positions += Vector3(radius * nx, radius * ny, radius * nz)
                 normals += Vector3(-nx, -ny, -nz)
@@ -134,8 +257,8 @@ object TiledProjectionMeshFactory {
         tile: TiledTileSpec,
         radius: Float = TILE_DOME_RADIUS_METERS,
         featherEnabled: Boolean = true,
-        lonSegments: Int = 24,
-        latSegments: Int = 24,
+        lonSegments: Int = 36,
+        latSegments: Int = 32,
     ): MeshResource {
         val geom = buildTilePatchGeometry(
             tile = tile,

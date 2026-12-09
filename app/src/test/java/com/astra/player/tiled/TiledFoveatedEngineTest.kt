@@ -180,4 +180,87 @@ class TiledFoveatedEngineTest {
         assertTrue("Expected yaw ~0 deg, got $yawDeg", abs(yawDeg) < 0.05f)
         assertTrue("Expected pitch ~0 deg, got $pitchDeg", abs(pitchDeg) < 0.05f)
     }
+
+    @Test
+    fun tileLayerRadiiSeparateAllFourAdjacentOverlapNeighbors() {
+        val radii = listOf(
+            TiledProjectionMeshFactory.tileRadiusFor(0, 0),
+            TiledProjectionMeshFactory.tileRadiusFor(0, 1),
+            TiledProjectionMeshFactory.tileRadiusFor(1, 0),
+            TiledProjectionMeshFactory.tileRadiusFor(1, 1),
+        ).sorted()
+        assertEquals(4, radii.toSet().size)
+        // Worst-case 360° Base Dome (144x64) chord center radius must stay strictly BEHIND outermost tile
+        val baseMinChordR = TiledProjectionMeshFactory.BASE_DOME_RADIUS_METERS *
+            cos((360.0 / 144.0 / 2.0) * PI / 180.0).toFloat() *
+            cos((180.0 / 64.0 / 2.0) * PI / 180.0).toFloat()
+        assertTrue(
+            "Outermost tile (${radii.last()}m) must clear 360° base chord ($baseMinChordR m) by > 10 cm",
+            baseMinChordR - radii.last() > 0.10f,
+        )
+        // Adjacent tile layer separation must exceed worst-case polar tile (75°x52.5° @ 36x32) chord sagitta
+        val polarSagitta = radii.last() * (1f - cos((75.0 / 36.0 / 2.0) * PI / 180.0).toFloat() *
+            cos((52.5 / 32.0 / 2.0) * PI / 180.0).toFloat())
+        for (i in 0 until radii.size - 1) {
+            assertTrue(
+                "Tile layer gap (${radii[i + 1] - radii[i]}m) must exceed polar sagitta ($polarSagitta m)",
+                (radii[i + 1] - radii[i]) > polarSagitta * 3f,
+            )
+        }
+    }
+
+    @Test
+    fun midRingLayerRadiiSeparateAllSixOverlapNeighbors() {
+        val radii = buildList {
+            for (r in 0..1) {
+                for (c in 0..2) {
+                    add(TiledProjectionMeshFactory.midTileRadiusFor(r, c))
+                }
+            }
+        }.sorted()
+        assertEquals(6, radii.toSet().size)
+        val baseMinChordR = TiledProjectionMeshFactory.BASE_DOME_RADIUS_METERS *
+            cos((360.0 / 144.0 / 2.0) * PI / 180.0).toFloat() *
+            cos((180.0 / 64.0 / 2.0) * PI / 180.0).toFloat()
+        assertTrue(
+            "Outermost Mid-Ring (${radii.last()}m) must stay inside 360° base chord ($baseMinChordR m)",
+            baseMinChordR - radii.last() > 0.05f,
+        )
+        assertTrue(
+            "Innermost Mid-Ring (${radii.first()}m) must stay outside Fovea (${TiledProjectionMeshFactory.TILE_DOME_RADIUS_METERS}m)",
+            radii.first() - TiledProjectionMeshFactory.TILE_DOME_RADIUS_METERS >= 0.04f,
+        )
+        val midSagitta = radii.last() * (1f - cos((67.5 / 48.0 / 2.0) * PI / 180.0).toFloat() *
+            cos((50.625 / 32.0 / 2.0) * PI / 180.0).toFloat())
+        for (i in 0 until radii.size - 1) {
+            assertTrue(
+                "Mid-Ring layer gap (${radii[i + 1] - radii[i]}m) must exceed chord sagitta ($midSagitta m)",
+                (radii[i + 1] - radii[i]) > midSagitta * 3f,
+            )
+        }
+    }
+
+    @Test
+    fun tileFeatherGlParamsNormalizeBorderWidthsAndEyeSplit() {
+        val m = buildSampleManifest()
+        val centerTile = m.tileAt(1, 1)!!
+        val params = TileFeatherParams.fromTile(
+            tile = centerTile,
+            stereoLayout = m.stereoLayout,
+            enabled = true,
+        )
+        assertEquals(TileFeatherParams.EYE_SPLIT_SBS, params.eyeSplitMode)
+        assertTrue(params.enabled)
+        assertTrue(params.featherLeftUv > 0.05f && params.featherLeftUv < 0.25f)
+        assertTrue(params.featherRightUv > 0.05f && params.featherRightUv < 0.25f)
+        assertTrue(params.featherBottomUv > 0.05f && params.featherBottomUv < 0.25f)
+        assertTrue(params.featherTopUv > 0.05f && params.featherTopUv < 0.25f)
+
+        val cornerTile = m.tileAt(0, 0)!!
+        val cornerParams = TileFeatherParams.fromTile(cornerTile, m.stereoLayout, enabled = true)
+        assertEquals(0f, cornerParams.featherLeftUv, 1e-5f)
+        assertEquals(0f, cornerParams.featherTopUv, 1e-5f)
+        assertTrue(cornerParams.featherRightUv > 0.05f)
+        assertTrue(cornerParams.featherBottomUv > 0.05f)
+    }
 }

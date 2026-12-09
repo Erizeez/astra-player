@@ -334,8 +334,13 @@ fun ImmersiveStageScreen() {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                val swapSummary = if (tiledDiag.lastSwapTotalMs > 0L) {
+                                    " | 首帧${tiledDiag.lastSwapTotalMs}ms(IO:${tiledDiag.lastSwapIoMs}+解:${tiledDiag.lastSwapDecodeMs}+淡:${tiledDiag.lastSwapFadeMs})"
+                                } else {
+                                    ""
+                                }
                                 Text(
-                                    text = "${tiledDiag.trackingSource.label} (${tiledDiag.gazeYawDeg.toInt()}°,${tiledDiag.gazePitchDeg.toInt()}°) | $activeSummary | 误差≤${tiledDiag.maxDriftMs}ms | 切${tiledDiag.totalSwitches}次",
+                                    text = "${tiledDiag.trackingSource.label} (${tiledDiag.gazeYawDeg.toInt()}°,${tiledDiag.gazePitchDeg.toInt()}°) | $activeSummary | 误差≤${tiledDiag.maxDriftMs}ms$swapSummary | 切${tiledDiag.totalSwitches}次",
                                     style = PicoTheme.typography.labelSmall,
                                     color = PicoTheme.colorScheme.labelPrimary,
                                 )
@@ -346,7 +351,7 @@ fun ImmersiveStageScreen() {
                                     },
                                     size = ButtonDefaults.Small,
                                     colors = AstraButtonStyles.ghostButtonColors(),
-                                ) { Text(if (tiledDiag.tilesVisible) "12K层:开" else "12K层:关(4K底)") }
+                                ) { Text(if (tiledDiag.tilesVisible) "高清层:开" else "高清层:关(底球)") }
                                 Button(
                                     onClick = {
                                         controller.toggleTiledFrozen()

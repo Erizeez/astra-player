@@ -29,6 +29,7 @@ data class TiledTileSpec(
     val featherRightDeg: Float = 0f,
     val featherTopDeg: Float = 0f,
     val featherBottomDeg: Float = 0f,
+    val cubeFace: Int = -1,
 ) {
     val centerLonDeg: Float get() = (coreLonMinDeg + coreLonMaxDeg) * 0.5f
     val centerLatDeg: Float get() = (coreLatMinDeg + coreLatMaxDeg) * 0.5f
@@ -53,7 +54,7 @@ data class TiledManifest(
     val tiles: List<TiledTileSpec>,
 ) {
     val maxActiveSlots: Int
-        get() = (activeWindowCols * activeWindowRows).coerceIn(1, 4)
+        get() = (activeWindowCols * activeWindowRows).coerceIn(1, 6)
 
     fun tileAt(row: Int, col: Int): TiledTileSpec? =
         tiles.firstOrNull { it.row == row && it.col == col }
@@ -92,6 +93,7 @@ data class TiledManifest(
                     featherRightDeg = t.optDouble("featherRightDeg", 0.0).toFloat(),
                     featherTopDeg = t.optDouble("featherTopDeg", 0.0).toFloat(),
                     featherBottomDeg = t.optDouble("featherBottomDeg", 0.0).toFloat(),
+                    cubeFace = t.optInt("cubeFace", -1),
                 )
             }
             val projName = root.optString("projection", "EQUIRECT_180")

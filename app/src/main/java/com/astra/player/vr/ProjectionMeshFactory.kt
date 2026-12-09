@@ -76,11 +76,15 @@ object ProjectionMeshFactory {
             radius = domeRadiusMeters,
             horizontalFovDeg = 180f,
             name = "astra_equirect_180",
+            lonSegments = 72,
+            latSegments = 64,
         )
         VideoProjection.EQUIRECT_360 -> createEquirectDome(
             radius = domeRadiusMeters,
             horizontalFovDeg = 360f,
             name = "astra_equirect_360",
+            lonSegments = 144,
+            latSegments = 64,
         )
         VideoProjection.FISHEYE_180 -> createFisheyeDome(domeRadiusMeters, 180f, "astra_fisheye_180")
         VideoProjection.FISHEYE_190 -> createFisheyeDome(domeRadiusMeters, 190f, "astra_fisheye_190")

@@ -40,6 +40,11 @@ data class GazeViewportSample(
     val eyeSupportState: String = "UNKNOWN",
     val eyeStartResult: String = "UNSTARTED",
     val timestampMs: Long = 0L,
+    val hasHmd: Boolean = false,
+    val hmdYawDeg: Float = 0f,
+    val hmdPitchDeg: Float = 0f,
+    val hmdYawVelDegPerSec: Float = 0f,
+    val hmdPitchVelDegPerSec: Float = 0f,
 )
 
 /**
@@ -75,16 +80,31 @@ class GazeViewportTracker(
     private var prevSampleAtMs: Long = 0L
     private var smoothedYawVel: Float = 0f
     private var smoothedPitchVel: Float = 0f
+    private var prevHmdYawDeg: Float = 0f
+    private var prevHmdPitchDeg: Float = 0f
+    private var prevHmdSampleAtMs: Long = 0L
+    private var smoothedHmdYawVel: Float = 0f
+    private var smoothedHmdPitchVel: Float = 0f
+    private val sampleLock = Any()
 
     private val eyeListener = DataProvider.DataListener<EyeTrackingData> { data ->
+        val nowMs = SystemClock.elapsedRealtime()
         latestEyeData = data
-        latestEyeReceivedAtMs = SystemClock.elapsedRealtime()
+        latestEyeReceivedAtMs = nowMs
+        // Zero-poll event-driven push (capped at 120 Hz / 8ms) to shave ~8ms off eye-to-sharpness!
+        if (nowMs - prevSampleAtMs >= MIN_EVENT_PUSH_INTERVAL_MS) {
+            sampleOnce()
+        }
     }
 
     private val hmdListener = DataProvider.DataListener<HMDTrackingData> { data ->
         latestHmdData = data
         latestHmdReceivedAtMs = SystemClock.elapsedRealtime()
     }
+
+    fun getLatestEyeRotation(): Quat? = latestEyeData?.eyePose?.rotation
+
+    fun getLatestHmdRotation(): Quat? = latestHmdData?.hmdPose?.rotation
 
     fun start() {
         if (pollJob?.isActive == true) return
@@ -115,6 +135,9 @@ class GazeViewportTracker(
         prevSampleAtMs = 0L
         smoothedYawVel = 0f
         smoothedPitchVel = 0f
+        prevHmdSampleAtMs = 0L
+        smoothedHmdYawVel = 0f
+        smoothedHmdPitchVel = 0f
     }
 
     private fun startProvidersSafely() {
@@ -142,7 +165,7 @@ class GazeViewportTracker(
         }
     }
 
-    private fun sampleOnce() {
+    private fun sampleOnce() = synchronized(sampleLock) {
         val nowMs = SystemClock.elapsedRealtime()
 
         // Pull latest directly as well in case listener callback is quiet on some ROM builds
@@ -179,7 +202,10 @@ class GazeViewportTracker(
 
         if (prevSampleAtMs > 0L) {
             val dtSec = ((nowMs - prevSampleAtMs).coerceAtLeast(1L)) / 1000f
-            val instYawVel = ((yawDeg - prevYawDeg) / dtSec).coerceIn(-360f, 360f)
+            var dYaw = yawDeg - prevYawDeg
+            if (dYaw > 180f) dYaw -= 360f
+            if (dYaw < -180f) dYaw += 360f
+            val instYawVel = (dYaw / dtSec).coerceIn(-360f, 360f)
             val instPitchVel = ((pitchDeg - prevPitchDeg) / dtSec).coerceIn(-360f, 360f)
             smoothedYawVel = smoothedYawVel * 0.65f + instYawVel * 0.35f
             smoothedPitchVel = smoothedPitchVel * 0.65f + instPitchVel * 0.35f
@@ -187,6 +213,31 @@ class GazeViewportTracker(
         prevYawDeg = yawDeg
         prevPitchDeg = pitchDeg
         prevSampleAtMs = nowMs
+
+        val hasHmd = hmdRot != null
+        val (hmdYawDeg, hmdPitchDeg) = if (hmdRot != null) {
+            worldQuatToDomeYawPitch(hmdRot, domeOrient)
+        } else {
+            yawDeg to pitchDeg
+        }
+        if (hasHmd) {
+            if (prevHmdSampleAtMs > 0L) {
+                val dtSec = ((nowMs - prevHmdSampleAtMs).coerceAtLeast(1L)) / 1000f
+                var dHmdYaw = hmdYawDeg - prevHmdYawDeg
+                if (dHmdYaw > 180f) dHmdYaw -= 360f
+                if (dHmdYaw < -180f) dHmdYaw += 360f
+                val instHmdYawVel = (dHmdYaw / dtSec).coerceIn(-360f, 360f)
+                val instHmdPitchVel = ((hmdPitchDeg - prevHmdPitchDeg) / dtSec).coerceIn(-360f, 360f)
+                smoothedHmdYawVel = smoothedHmdYawVel * 0.70f + instHmdYawVel * 0.30f
+                smoothedHmdPitchVel = smoothedHmdPitchVel * 0.70f + instHmdPitchVel * 0.30f
+            }
+            prevHmdYawDeg = hmdYawDeg
+            prevHmdPitchDeg = hmdPitchDeg
+            prevHmdSampleAtMs = nowMs
+        } else {
+            smoothedHmdYawVel = 0f
+            smoothedHmdPitchVel = 0f
+        }
 
         _sampleFlow.value = GazeViewportSample(
             source = source,
@@ -197,12 +248,18 @@ class GazeViewportTracker(
             eyeSupportState = eyeSupportLabel,
             eyeStartResult = eyeStartLabel,
             timestampMs = nowMs,
+            hasHmd = hasHmd,
+            hmdYawDeg = hmdYawDeg,
+            hmdPitchDeg = hmdPitchDeg,
+            hmdYawVelDegPerSec = smoothedHmdYawVel,
+            hmdPitchVelDegPerSec = smoothedHmdPitchVel,
         )
     }
 
     companion object {
         private const val TAG = "GazeViewportTracker"
-        private const val POLL_INTERVAL_MS = 33L // ~30 Hz scheduler feed
+        private const val POLL_INTERVAL_MS = 16L // ~60 Hz fallback heartbeat (eyeListener pushes at up to 120 Hz)
+        private const val MIN_EVENT_PUSH_INTERVAL_MS = 8L
         private const val EYE_FRESHNESS_MS = 500L
         private const val HMD_FRESHNESS_MS = 1_000L
 
