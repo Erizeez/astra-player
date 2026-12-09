@@ -129,7 +129,9 @@ class VfsDataSource(
  * ExoPlayer's repeated close()+open(newOffset) calls during seeking on 20GB files, and propagates
  * scrubbing state so background prefetch does not compete with live slider drags.
  */
-class SharedStreamHolder {
+class SharedStreamHolder(
+    private val lightweight: Boolean = false,
+) {
     private var activeUri: String? = null
     private var activeStream: RandomAccessMediaStream? = null
     @Volatile
@@ -144,7 +146,11 @@ class SharedStreamHolder {
             return existing
         }
         releaseAllAsync()
-        val opened = vfsRegistry.openRandomAccess(uri)
+        val opened = if (lightweight) {
+            vfsRegistry.openRandomAccessLightweight(uri)
+        } else {
+            vfsRegistry.openRandomAccess(uri)
+        }
         (opened as? ReadAheadRingStream)?.setScrubbingMode(scrubbingMode)
         activeUri = uri
         activeStream = opened

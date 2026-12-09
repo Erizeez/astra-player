@@ -13,6 +13,10 @@ local.properties
 Thumbs.db
 .vscode/
 
+# Python bytecode cache (tools/astv)
+__pycache__/
+*.py[cod]
+
 # Local performance check artifacts
 performance-check/
 

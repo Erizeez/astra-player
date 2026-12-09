@@ -32,6 +32,7 @@ import com.astra.player.data.AstraDatabase
 import com.astra.player.platform.AstraApp
 import com.astra.player.player.EnginePlaybackState
 import com.astra.player.player.PlayerController
+import com.astra.player.tiled.TiledVideoEngine
 import com.astra.player.vr.StageViewTransform
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
@@ -71,6 +72,7 @@ fun ImmersiveStageScreen() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = AstraApp.controller
     val state by controller.uiState.collectAsState()
+    val tiledDiag by controller.tiledDiagnosticsFlow.collectAsState()
     val viewOrientation by controller.viewOrientationFlow.collectAsState()
     val scrubPreview by controller.scrubPreviewFlow.collectAsState()
     val previewStrips by controller.previewStripsFlow.collectAsState()
@@ -169,6 +171,14 @@ fun ImmersiveStageScreen() {
     }
 
     val domeEntity = remember { Entity().apply { setName("AstraImmersiveVideoEntity") } }
+    val tileEntities = remember {
+        List(TiledVideoEngine.MAX_TILE_SLOTS) { idx ->
+            Entity().apply {
+                setName("AstraTiledOverlay_$idx")
+                enabled = false
+            }
+        }
+    }
 
     // Complementary solid black rear shells for 180° / Fisheye 180°–220° domes + zero-flicker
     // 360° progressive dimming shells (Mixed VST 0% <-> pure black cinema/VR 100%).
@@ -180,10 +190,11 @@ fun ImmersiveStageScreen() {
     val tapWalls = remember { createOmnidirectionalTapWalls() }
 
     DisposableEffect(domeEntity) {
-        controller.onImmersiveStageMounted(domeEntity)
+        controller.onImmersiveStageMounted(domeEntity, tileEntities)
         onDispose {
             controller.onImmersiveStageDisposed(domeEntity)
             domeEntity.destroy()
+            tileEntities.forEach { runCatching { it.destroy() } }
             backdropEntities.values.forEach { runCatching { it.destroy() } }
             runCatching { dimmingShells.opaqueShell.destroy() }
             runCatching { dimmingShells.transparentShell.destroy() }
@@ -309,6 +320,56 @@ fun ImmersiveStageScreen() {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (tiledDiag.active) {
+                            val activeSummary = tiledDiag.slots.joinToString(" ") { s ->
+                                val tag = s.tileId ?: "--"
+                                val mark = if (s.ready) "✓" else "…"
+                                "$tag$mark"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(PicoTheme.colorScheme.fillSecondary.copy(alpha = 0.80f))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val swapSummary = if (tiledDiag.lastSwapTotalMs > 0L) {
+                                    " | 首帧${tiledDiag.lastSwapTotalMs}ms(IO:${tiledDiag.lastSwapIoMs}+解:${tiledDiag.lastSwapDecodeMs}+淡:${tiledDiag.lastSwapFadeMs})"
+                                } else {
+                                    ""
+                                }
+                                Text(
+                                    text = "${tiledDiag.trackingSource.label} (${tiledDiag.gazeYawDeg.toInt()}°,${tiledDiag.gazePitchDeg.toInt()}°) | $activeSummary | 误差≤${tiledDiag.maxDriftMs}ms$swapSummary | 切${tiledDiag.totalSwitches}次",
+                                    style = PicoTheme.typography.labelSmall,
+                                    color = PicoTheme.colorScheme.labelPrimary,
+                                )
+                                Button(
+                                    onClick = {
+                                        controller.toggleTiledOverlayVisible()
+                                        wakeAndResetTimer()
+                                    },
+                                    size = ButtonDefaults.Small,
+                                    colors = AstraButtonStyles.ghostButtonColors(),
+                                ) { Text(if (tiledDiag.tilesVisible) "高清层:开" else "高清层:关(底球)") }
+                                Button(
+                                    onClick = {
+                                        controller.toggleTiledFrozen()
+                                        wakeAndResetTimer()
+                                    },
+                                    size = ButtonDefaults.Small,
+                                    colors = AstraButtonStyles.ghostButtonColors(),
+                                ) { Text(if (tiledDiag.tilesFrozen) "已冻结切片" else "冻结看边界") }
+                                Button(
+                                    onClick = {
+                                        controller.toggleTiledFeather()
+                                        wakeAndResetTimer()
+                                    },
+                                    size = ButtonDefaults.Small,
+                                    colors = AstraButtonStyles.ghostButtonColors(),
+                                ) { Text(if (tiledDiag.featherEnabled) "羽化:开" else "羽化:关") }
+                            }
+                        }
                         if (state.showStageFeatureTip) {
                             Row(
                                 modifier = Modifier
@@ -360,6 +421,7 @@ fun ImmersiveStageScreen() {
         },
         initial = { content, attachments ->
             content.addEntity(domeEntity)
+            tileEntities.forEach { content.addEntity(it) }
             backdropEntities.values.forEach { content.addEntity(it) }
             content.addEntity(dimmingShells.opaqueShell)
             content.addEntity(dimmingShells.transparentShell)
@@ -401,6 +463,7 @@ fun ImmersiveStageScreen() {
                     setEulerAngles(EulerAngles(placement.pitchDeg, placement.yawDeg, 0f))
                 }
             }
+            controller.updateTiledStageTransform(viewOrientation)
 
             StageViewTransform.applyEnvironmentImmersion(
                 shells = dimmingShells,

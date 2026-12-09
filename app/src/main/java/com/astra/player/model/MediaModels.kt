@@ -27,8 +27,17 @@ data class VirtualFile(
     val extension: String
         get() = name.substringAfterLast('.', "").lowercase()
 
+    val isTiledManifest: Boolean
+        get() = !isDirectory && (extension == "astratiled" || name.equals("astra_tiled.json", ignoreCase = true))
+
+    val isAstv: Boolean
+        get() = !isDirectory && extension == "astv"
+
+    val isTiledMedia: Boolean
+        get() = isTiledManifest || isAstv
+
     val isVideo: Boolean
-        get() = !isDirectory && extension in VIDEO_EXTENSIONS
+        get() = !isDirectory && (extension in VIDEO_EXTENSIONS || isTiledMedia)
 
     val isSubtitle: Boolean
         get() = !isDirectory && extension in SUBTITLE_EXTENSIONS
@@ -36,7 +45,8 @@ data class VirtualFile(
     companion object {
         val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "m2ts",
-            "mts", "flv", "wmv", "mpg", "mpeg", "3gp", "vob", "ogv"
+            "mts", "flv", "wmv", "mpg", "mpeg", "3gp", "vob", "ogv",
+            "astratiled", "astv",
         )
         val SUBTITLE_EXTENSIONS = setOf(
             "srt", "ass", "ssa", "vtt", "sub", "lrc"

@@ -30,9 +30,9 @@ val hasReleaseSigning = resolvedStorePath != null &&
 
 val appVersionCode = providers.gradleProperty("versionCode")
     .map { it.toInt() }
-    .getOrElse(1)
+    .getOrElse(2)
 val appVersionName = providers.gradleProperty("versionName")
-    .getOrElse("0.1.0")
+    .getOrElse("0.2.0")
 
 android {
     namespace = "com.astra.player"

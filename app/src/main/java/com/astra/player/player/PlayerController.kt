@@ -34,6 +34,10 @@ import com.astra.player.preview.PreviewCacheStore
 import com.astra.player.preview.PreviewQueueSummary
 import com.astra.player.preview.VideoPreviewManager
 import com.astra.player.subtitle.SubtitleManager
+import com.astra.player.astv.AstvFileHeader
+import com.astra.player.tiled.TiledDiagnosticsState
+import com.astra.player.tiled.TiledManifest
+import com.astra.player.tiled.TiledVideoEngine
 import com.astra.player.vfs.DlnaMediaProvider
 import com.astra.player.vfs.LocalMediaProvider
 import com.astra.player.vfs.SmbMediaProvider
@@ -323,6 +327,7 @@ class PlayerController(context: Context) {
     // Shared ECS video entities (bound from PlanarPlayerScreen and ImmersiveStageScreen)
     var planarVideoEntity: Entity? = null
     var immersiveVideoEntity: Entity? = null
+    private var immersiveTileEntities: List<Entity> = emptyList()
 
     // Bound from DefaultWindowContainer so Stage can reliably restore the main window
     // even when the minimized window's Choreographer/recomposition is paused.
@@ -433,6 +438,32 @@ class PlayerController(context: Context) {
             }
         },
     )
+
+    val tiledEngine: TiledVideoEngine = TiledVideoEngine(
+        context = appContext,
+        vfsRegistry = vfsRegistry,
+        scope = scope,
+        domeOrientationProvider = { _viewOrientationFlow.value },
+        onStateChanged = { state, error ->
+            _uiState.update {
+                it.copy(
+                    playbackState = state,
+                    playbackError = error ?: if (state != EnginePlaybackState.ERROR) null else it.playbackError,
+                )
+            }
+            if (state == EnginePlaybackState.PLAYING || state == EnginePlaybackState.READY) {
+                startPlaybackTicker()
+            } else if (state == EnginePlaybackState.IDLE || state == EnginePlaybackState.ENDED || state == EnginePlaybackState.ERROR) {
+                previewManager.setPausedForOpening(false)
+            }
+        },
+        onFirstFrameRendered = {
+            previewManager.setPausedForOpening(false)
+        },
+    )
+
+    val tiledDiagnosticsFlow: StateFlow<TiledDiagnosticsState>
+        get() = tiledEngine.diagnosticsFlow
 
     init {
         val savedHideHands = playerPrefs.getBoolean(KEY_HIDE_HANDS_IN_STAGE, false)
@@ -1296,7 +1327,16 @@ class PlayerController(context: Context) {
             ?: file.parentUri?.trimEnd('/')?.substringAfterLast('/')
         recordFrequentDirectoryPlay(file, parentFolderName)
         val memoryDecisionSync = resolvePersistedMemorySync(file)
-        val fastDecision = memoryDecisionSync ?: vrDetector.classifyFastSync(file, parentFolderName)
+        val fastDecision = if (file.isTiledMedia) {
+            VrFormatDecision(
+                spec = VrFormatSpec.VR180_SBS,
+                source = DetectionSource.CONTAINER_METADATA,
+                confidence = 1.0f,
+                reason = if (file.isAstv) "ASTV 原生单文件眼动分片" else "Astra 12K/16K 动态切片清单",
+            )
+        } else {
+            memoryDecisionSync ?: vrDetector.classifyFastSync(file, parentFolderName)
+        }
 
         val nav = mainWindowNavigator
         val stageAlreadyOpen = _uiState.value.isImmersiveStageOpen || immersiveVideoEntity != null
@@ -1453,6 +1493,107 @@ class PlayerController(context: Context) {
                 }
             }
 
+            if (file.isAstv) {
+                engine.stop()
+                engine.detachActiveVideoEntity()
+                val parsed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        vfsRegistry.openRandomAccessLightweight(file.uri).use { stream ->
+                            AstvFileHeader.open(stream)
+                        }
+                    }
+                }
+                if (sessionId != openSessionId) return@launch
+                val header = parsed.getOrNull()
+                if (header == null) {
+                    val errMsg = parsed.exceptionOrNull()?.message ?: "解析 ASTV 索引头失败"
+                    _uiState.update {
+                        it.copy(
+                            playbackState = EnginePlaybackState.ERROR,
+                            playbackError = "ASTV 文件解析失败: $errMsg",
+                        )
+                    }
+                    return@launch
+                }
+                val astvSpec = VrFormatSpec(
+                    projection = header.projection,
+                    stereoLayout = header.stereoLayout,
+                )
+                val astvDecision = VrFormatDecision(
+                    spec = astvSpec,
+                    source = DetectionSource.CONTAINER_METADATA,
+                    confidence = 1.0f,
+                    reason = "ASTV ${header.sourceWidth}x${header.sourceHeight} (${header.tiles.size}T PTS-Lock)",
+                )
+                val resK = ((header.sourceWidth + 512) / 1024).coerceAtLeast(4)
+                _uiState.update {
+                    it.copy(
+                        videoWidth = header.sourceWidth,
+                        videoHeight = header.sourceHeight,
+                        vrDecision = astvDecision,
+                        vrBannerMessage = "ASTV ${resK}K 眼动热切 · ${header.tiles.size}片",
+                        meshRevision = it.meshRevision + 1,
+                    )
+                }
+                immersiveVideoEntity?.let { dome ->
+                    tiledEngine.attachStageEntities(dome, immersiveTileEntities)
+                }
+                tiledEngine.setVolume(_uiState.value.volume)
+                tiledEngine.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                tiledEngine.openAstvMedia(file.uri, header, startPositionMs = 0L)
+                return@launch
+            }
+
+            if (file.isTiledManifest) {
+                engine.stop()
+                engine.detachActiveVideoEntity()
+                val parsed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = vfsRegistry.readSmallFile(file.uri)
+                        TiledManifest.parse(bytes.toString(Charsets.UTF_8))
+                    }
+                }
+                if (sessionId != openSessionId) return@launch
+                val manifest = parsed.getOrNull()
+                if (manifest == null) {
+                    val errMsg = parsed.exceptionOrNull()?.message ?: "解析切片清单失败"
+                    _uiState.update {
+                        it.copy(
+                            playbackState = EnginePlaybackState.ERROR,
+                            playbackError = "切片包解析失败: $errMsg",
+                        )
+                    }
+                    return@launch
+                }
+                val tiledSpec = VrFormatSpec(
+                    projection = manifest.projection,
+                    stereoLayout = manifest.stereoLayout,
+                )
+                val tiledDecision = VrFormatDecision(
+                    spec = tiledSpec,
+                    source = DetectionSource.CONTAINER_METADATA,
+                    confidence = 1.0f,
+                    reason = "Astra Tiled ${manifest.sourceWidth}x${manifest.sourceHeight} (${manifest.gridCols}x${manifest.gridRows})",
+                )
+                _uiState.update {
+                    it.copy(
+                        videoWidth = manifest.sourceWidth,
+                        videoHeight = manifest.sourceHeight,
+                        vrDecision = tiledDecision,
+                        vrBannerMessage = "12K 眼动切片 · ${manifest.gridCols}×${manifest.gridRows}",
+                        meshRevision = it.meshRevision + 1,
+                    )
+                }
+                immersiveVideoEntity?.let { dome ->
+                    tiledEngine.attachStageEntities(dome, immersiveTileEntities)
+                }
+                tiledEngine.setVolume(_uiState.value.volume)
+                tiledEngine.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                tiledEngine.openTiledMedia(file.uri, manifest, startPositionMs = 0L)
+                return@launch
+            }
+
+            tiledEngine.stop()
             val preferMvHevc = initialDecision.spec.stereoLayout == com.astra.player.model.StereoLayout.MV_HEVC
             engine.openMedia(
                 file.uri,
@@ -1874,13 +2015,15 @@ class PlayerController(context: Context) {
 
     fun isExitingStage(): Boolean = isExitingStage
 
-    fun onImmersiveStageMounted(entity: Entity) {
+    fun onImmersiveStageMounted(entity: Entity, tileEntities: List<Entity> = emptyList()) {
         val prev = immersiveVideoEntity
         if (prev != null && prev !== entity) {
             engine.detachVideoFromEntity(prev)
         }
         engine.detachVideoFromEntity(planarVideoEntity)
         immersiveVideoEntity = entity
+        immersiveTileEntities = tileEntities
+        tiledEngine.attachStageEntities(entity, tileEntities)
         if (!_uiState.value.isImmersiveStageOpen) {
             _uiState.update { it.copy(isImmersiveStageOpen = true) }
         }
@@ -1890,12 +2033,34 @@ class PlayerController(context: Context) {
     }
 
     fun onImmersiveStageDisposed(entity: Entity) {
+        if (tiledEngine.isActive()) {
+            tiledEngine.detachStageEntities()
+        }
         engine.detachVideoFromEntity(entity)
         if (immersiveVideoEntity === entity) {
             immersiveVideoEntity = null
+            immersiveTileEntities = emptyList()
         }
         pendingStageDisposeSignal?.complete(Unit)
         ensureMainWindowRestoredOnStageDispose()
+    }
+
+    fun updateTiledStageTransform(orientation: StageViewOrientation) {
+        if (tiledEngine.isActive()) {
+            tiledEngine.updateTransform(orientation)
+        }
+    }
+
+    fun toggleTiledOverlayVisible() {
+        tiledEngine.setTilesVisible(!tiledDiagnosticsFlow.value.tilesVisible)
+    }
+
+    fun toggleTiledFrozen() {
+        tiledEngine.setTilesFrozen(!tiledDiagnosticsFlow.value.tilesFrozen)
+    }
+
+    fun toggleTiledFeather() {
+        tiledEngine.setFeatherEnabled(!tiledDiagnosticsFlow.value.featherEnabled)
     }
 
     fun exitImmersiveStage(stageNavigator: SpatialNavigator?, closePlayer: Boolean) {
@@ -1980,6 +2145,14 @@ class PlayerController(context: Context) {
         if (isClosingOldStageForSwitch || isExitingStage) return
         val state = _uiState.value
         val spec = state.vrDecision.spec
+        if (tiledEngine.isActive()) {
+            tiledEngine.setForce2D(spec.force2D)
+            val dome = immersiveVideoEntity
+            if (dome != null) {
+                tiledEngine.attachStageEntities(dome, immersiveTileEntities)
+            }
+            return
+        }
         if (state.isImmersiveStageOpen) {
             val dome = immersiveVideoEntity
             if (dome != null) {
@@ -2095,13 +2268,15 @@ class PlayerController(context: Context) {
         }
     }
 
-    fun togglePlayPause() = engine.togglePlayPause()
+    fun togglePlayPause() {
+        if (tiledEngine.isActive()) tiledEngine.togglePlayPause() else engine.togglePlayPause()
+    }
 
     fun seekTo(ms: Long) {
         if (_uiState.value.activeSubtitle?.sourceType == SubtitleSourceType.EMBEDDED_TRACK) {
             embeddedCueText = null
         }
-        engine.seekTo(ms)
+        if (tiledEngine.isActive()) tiledEngine.seekTo(ms) else engine.seekTo(ms)
         updatePositionAndSubtitlePreview(ms)
     }
 
@@ -2110,7 +2285,7 @@ class PlayerController(context: Context) {
         if (_uiState.value.activeSubtitle?.sourceType == SubtitleSourceType.EMBEDDED_TRACK) {
             embeddedCueText = null
         }
-        engine.beginScrubbing()
+        if (tiledEngine.isActive()) tiledEngine.beginScrubbing() else engine.beginScrubbing()
         _scrubPreviewFlow.value = ScrubPreviewState(
             isScrubbing = true,
             startPositionMs = startPositionMs,
@@ -2120,7 +2295,7 @@ class PlayerController(context: Context) {
     }
 
     fun updateScrubPosition(ms: Long) {
-        engine.updateScrubPosition(ms)
+        if (tiledEngine.isActive()) tiledEngine.updateScrubPosition(ms) else engine.updateScrubPosition(ms)
         _scrubPreviewFlow.update { it.copy(isScrubbing = true, targetPositionMs = ms) }
         updatePositionAndSubtitlePreview(ms)
     }
@@ -2129,7 +2304,7 @@ class PlayerController(context: Context) {
         if (_uiState.value.activeSubtitle?.sourceType == SubtitleSourceType.EMBEDDED_TRACK) {
             embeddedCueText = null
         }
-        engine.endScrubbing(finalMs)
+        if (tiledEngine.isActive()) tiledEngine.endScrubbing(finalMs) else engine.endScrubbing(finalMs)
         _scrubPreviewFlow.value = ScrubPreviewState(isScrubbing = false)
         previewManager.setPausedForScrubbing(false)
         updatePositionAndSubtitlePreview(finalMs)
@@ -2151,7 +2326,8 @@ class PlayerController(context: Context) {
     }
 
     fun seekRelative(deltaMs: Long) {
-        seekTo((engine.getCurrentPositionMs() + deltaMs).coerceAtLeast(0L))
+        val cur = if (tiledEngine.isActive()) tiledEngine.getCurrentPositionMs() else engine.getCurrentPositionMs()
+        seekTo((cur + deltaMs).coerceAtLeast(0L))
     }
 
     fun playNextVideo(): Boolean {
@@ -2178,7 +2354,7 @@ class PlayerController(context: Context) {
 
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1f)
-        engine.setVolume(clamped)
+        if (tiledEngine.isActive()) tiledEngine.setVolume(clamped) else engine.setVolume(clamped)
         _uiState.update { it.copy(volume = clamped) }
     }
 
@@ -2186,7 +2362,7 @@ class PlayerController(context: Context) {
         val clamped = speed.coerceIn(0.5f, 4.0f)
         preHoldSpeed = clamped
         if (_uiState.value.holdSpeedMode == HoldSpeedMode.NONE) {
-            engine.setPlaybackSpeed(clamped)
+            if (tiledEngine.isActive()) tiledEngine.setPlaybackSpeed(clamped) else engine.setPlaybackSpeed(clamped)
         }
         _uiState.update { it.copy(playbackSpeed = clamped) }
     }
@@ -2276,6 +2452,7 @@ class PlayerController(context: Context) {
         subtitleSelectGeneration++
         userSelectedSubtitleInSession = false
         embeddedCueText = null
+        tiledEngine.stop()
         engine.stop()
         subtitleManager.clear()
         _progressFlow.value = PlaybackProgressState()
@@ -2368,6 +2545,9 @@ class PlayerController(context: Context) {
 
     fun onAppBackgrounded() {
         stopHoldSpeed()
+        if (tiledEngine.isActive() && tiledEngine.isPlaying()) {
+            tiledEngine.pause()
+        }
         if (engine.isPlaying()) {
             engine.pause()
         }
@@ -2381,6 +2561,7 @@ class PlayerController(context: Context) {
         probeJob?.cancel()
         discoverJob?.cancel()
         previewManager.shutdown()
+        tiledEngine.release()
         engine.release()
         smbProvider.close()
     }
@@ -2390,10 +2571,12 @@ class PlayerController(context: Context) {
         tickJob = scope.launch {
             var ticks = 0
             while (isActive) {
-                if (!engine.isScrubbing()) {
-                    val pos = engine.getCurrentPositionMs()
-                    val dur = engine.getDurationMs()
-                    val buf = engine.getBufferedPositionMs()
+                val isTiled = tiledEngine.isActive()
+                val scrubbing = if (isTiled) tiledEngine.isScrubbing() else engine.isScrubbing()
+                if (!scrubbing) {
+                    val pos = if (isTiled) tiledEngine.getCurrentPositionMs() else engine.getCurrentPositionMs()
+                    val dur = if (isTiled) tiledEngine.getDurationMs() else engine.getDurationMs()
+                    val buf = if (isTiled) tiledEngine.getBufferedPositionMs() else engine.getBufferedPositionMs()
                     val prevProg = _progressFlow.value
                     val resolvedDur = if (dur > 0L) dur else prevProg.durationMs
                     _progressFlow.value = PlaybackProgressState(

@@ -270,7 +270,7 @@ class VideoPreviewManager(
         val coverOnly = !multiFrameLibraryEnabled.get()
         val depthLimit = (configuredConcurrency.get() * 4).coerceAtLeast(MIN_DIRECTORY_QUEUE_DEPTH)
         val videos = entries.asSequence()
-            .filter { it.isVideo }
+            .filter { it.isVideo && !it.isTiledMedia }
             .take(depthLimit)
             .map { vf ->
                 val key = AstraDatabase.buildMediaKey(vf.uri, vf.sizeBytes)
