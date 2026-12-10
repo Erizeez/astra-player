@@ -7,6 +7,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.PlaybackParams
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -79,6 +80,7 @@ class AstvDecoderEngine(
         var pendingOutIdx: Int = -1
         var pendingOutPtsUs: Long = -1L
         var lastRenderedPtsUs: Long = -1L
+        @Volatile var lastReleasedRenderSeq: Long = -1L
         @Volatile var swapGen: Long = 0L
         @Volatile var releasedFirstFrameGen: Long = -1L
         @Volatile var firstFrameRendered: Boolean = false
@@ -160,6 +162,9 @@ class AstvDecoderEngine(
     private val audioLoopCount = AtomicInteger(0)
     private val baseRenderedFrames = AtomicLong(0L)
     private val baseFirstFrameNotified = AtomicBoolean(false)
+    private val baseSteadyDropCount = AtomicLong(0L)
+    private val tileSteadyDropCount = AtomicLong(0L)
+    private val renderFrameSeq = AtomicLong(0L)
 
     // Audio
     private var audioCodec: MediaCodec? = null
@@ -253,6 +258,21 @@ class AstvDecoderEngine(
     fun getAudioLoopCount(): Int = audioLoopCount.get()
     fun getBaseRenderedFrames(): Long = baseRenderedFrames.get()
     fun isBaseReady(): Boolean = baseReady
+    fun getBaseSteadyDropCount(): Long = baseSteadyDropCount.get()
+    fun getTileSteadyDropCount(): Long = tileSteadyDropCount.get()
+    fun getBaseLastRenderedPtsUs(): Long = baseSlot.lastRenderedPtsUs
+    fun getSlotLastRenderedPtsUs(slotIndex: Int): Long = tileSlots.getOrNull(slotIndex)?.lastRenderedPtsUs ?: -1L
+    fun onRenderFrameConsumed() {
+        renderFrameSeq.incrementAndGet()
+        engineThread?.let { LockSupport.unpark(it) }
+    }
+    fun getCurrentGazeCoreSlotIndex(): Int {
+        val coreId = currentGazeCoreTileId ?: return -1
+        for (i in 0 until activeSlotCount) {
+            if (tileSlots[i].tileId == coreId) return i
+        }
+        return -1
+    }
 
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1f)
@@ -512,6 +532,7 @@ class AstvDecoderEngine(
 
     private fun runEngineLoop(initialStartUs: Long) {
         val bufInfo = MediaCodec.BufferInfo()
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
         try {
             initCodecs()
 
@@ -590,8 +611,7 @@ class AstvDecoderEngine(
                                 audioClockAnchored = true
                                 masterPtsUs = audioPts
                             } else {
-                                val delta = audioPts - masterPtsUs
-                                masterPtsUs = if (abs(delta) > 60_000L) audioPts else (masterPtsUs + dtUs + delta / 4L)
+                                masterPtsUs = stepAudioClockPll(masterPtsUs, dtUs, audioPts)
                             }
                         } else if (audioClockAnchored && (nowMs - lastAudioHeadAdvanceMs) < 120L) {
                             masterPtsUs += dtUs
@@ -770,14 +790,20 @@ class AstvDecoderEngine(
                     dequeueVideoSlotOutput(tileSlots[i], masterPtsUs, bufInfo, playingNow, frameDurUs)
                 }
 
-                val releaseThresholdUs = masterPtsUs + releaseThresholdBiasUs
-                releaseDueOutput(baseSlot, releaseThresholdUs, masterPtsUs, playingNow, frameDurUs)
+                val curRenderSeq = renderFrameSeq.get()
+                val activeBiasUs = if (curRenderSeq > 0L) {
+                    (frameDurUs * 85L / 100L).coerceIn(6_000L, 10_000L)
+                } else {
+                    releaseThresholdBiasUs
+                }
+                val releaseThresholdUs = masterPtsUs + activeBiasUs
+                releaseDueOutput(baseSlot, releaseThresholdUs, masterPtsUs, playingNow, frameDurUs, curRenderSeq)
                 for (i in 0 until activeSlotCount) {
-                    releaseDueOutput(tileSlots[i], releaseThresholdUs, masterPtsUs, playingNow, frameDurUs)
+                    releaseDueOutput(tileSlots[i], releaseThresholdUs, masterPtsUs, playingNow, frameDurUs, curRenderSeq)
                 }
 
                 val anyCatchup = tileSlots.any { it.trackId >= 2 && !it.firstFrameRendered }
-                LockSupport.parkNanos(if (anyCatchup) 700_000L else if (playingNow) 1_400_000L else 10_000_000L)
+                LockSupport.parkNanos(if (anyCatchup) 700_000L else if (playingNow) 1_200_000L else 10_000_000L)
             }
         } catch (t: Throwable) {
             if (running.get()) {
@@ -935,6 +961,7 @@ class AstvDecoderEngine(
                             val liveGop = header.findGopForPts(livePts)
                             slot.pendingOutIdx = -1
                             slot.pendingOutPtsUs = -1L
+                            slot.lastReleasedRenderSeq = -1L
                             slot.feedGopIdx = liveGop
                             slot.feedFrameIdx = 0
                             slot.needsCsd = true
@@ -965,6 +992,7 @@ class AstvDecoderEngine(
                 }
                 slot.pendingOutIdx = -1
                 slot.pendingOutPtsUs = -1L
+                slot.lastReleasedRenderSeq = -1L
                 slot.feedGopIdx = gopIdx
                 slot.feedFrameIdx = 0
                 slot.needsCsd = true
@@ -1055,6 +1083,7 @@ class AstvDecoderEngine(
                 slot.pendingOutPtsUs = -1L
                 slot.seekTargetPtsUs = -1L
                 slot.lastRenderedPtsUs = pts
+                slot.lastReleasedRenderSeq = -1L
                 if (!slot.isBase && slot.releasedFirstFrameGen != slot.swapGen) {
                     val seqBeforeRelease = tileAvailableSeqProvider(slot.slotIndex)
                     slot.firstFrameMinSeq = if (seqBeforeRelease < Long.MAX_VALUE / 4) seqBeforeRelease + 1L else 0L
@@ -1208,6 +1237,13 @@ class AstvDecoderEngine(
                     rawDropThreshold.coerceAtMost(maxDropUs)
                 }
                 if (pts < dropThreshold) {
+                    if (isPlaying && seekTarget < 0L && (slot.isBase || slot.firstFrameRendered)) {
+                        if (slot.isBase) {
+                            baseSteadyDropCount.incrementAndGet()
+                        } else {
+                            tileSteadyDropCount.incrementAndGet()
+                        }
+                    }
                     codec.releaseOutputBuffer(outIdx, false)
                 } else {
                     slot.pendingOutIdx = outIdx
@@ -1224,12 +1260,26 @@ class AstvDecoderEngine(
         masterPtsUs: Long,
         playingNow: Boolean,
         frameDurUs: Long,
+        curRenderSeq: Long = 0L,
     ) {
         if (slot.flushing.get()) return
         val outIdx = slot.pendingOutIdx
         if (outIdx < 0) return
         val pts = slot.pendingOutPtsUs
         val awaitingFirstRelease = (slot.releasedFirstFrameGen != slot.swapGen)
+        if (shouldGateRenderCycleRelease(
+                playingNow = playingNow,
+                curRenderSeq = curRenderSeq,
+                lastReleasedRenderSeq = slot.lastReleasedRenderSeq,
+                awaitingFirstRelease = awaitingFirstRelease,
+                ptsUs = pts,
+                masterPtsUs = masterPtsUs,
+                frameDurUs = frameDurUs,
+                desiredSpeed = desiredSpeed,
+            )
+        ) {
+            return
+        }
         val effectiveThreshold = if (!playingNow) {
             if (awaitingFirstRelease) {
                 // Frame already passed seekTarget filtering in dequeueVideoSlotOutput; release immediately
@@ -1248,6 +1298,7 @@ class AstvDecoderEngine(
             slot.seekTargetPtsUs = -1L
             slot.lastRenderedPtsUs = pts
             slot.lastDriftMs = (pts - masterPtsUs) / 1000L
+            slot.lastReleasedRenderSeq = curRenderSeq
             if (!slot.isBase && awaitingFirstRelease) {
                 val seqBeforeRelease = tileAvailableSeqProvider(slot.slotIndex)
                 slot.firstFrameMinSeq = if (seqBeforeRelease < Long.MAX_VALUE / 4) seqBeforeRelease + 1L else 0L
@@ -1431,6 +1482,38 @@ class AstvDecoderEngine(
             val effectiveDurMs = if (promotedToCenter) minOf(baseFadeDurMs, CENTER_FADE_IN_MS) else baseFadeDurMs
             if (effectiveDurMs <= 0L) return 1f
             return (elapsedMs.coerceAtLeast(0L).toFloat() / effectiveDurMs.toFloat()).coerceIn(0f, 1f)
+        }
+
+        internal fun stepAudioClockPll(
+            masterPtsUs: Long,
+            dtUs: Long,
+            audioPtsUs: Long,
+        ): Long {
+            val predicted = masterPtsUs + dtUs.coerceAtLeast(0L)
+            val delta = audioPtsUs - predicted
+            if (abs(delta) > 80_000L) return audioPtsUs
+            val corr = (delta / 16L).coerceIn(-800L, 800L)
+            return maxOf(masterPtsUs, predicted + corr)
+        }
+
+        internal fun shouldGateRenderCycleRelease(
+            playingNow: Boolean,
+            curRenderSeq: Long,
+            lastReleasedRenderSeq: Long,
+            awaitingFirstRelease: Boolean,
+            ptsUs: Long,
+            masterPtsUs: Long,
+            frameDurUs: Long,
+            desiredSpeed: Float,
+        ): Boolean {
+            if (!playingNow || curRenderSeq <= 0L || awaitingFirstRelease || desiredSpeed > 1.05f || lastReleasedRenderSeq != curRenderSeq) {
+                return false
+            }
+            // Catch-up escape: allow releasing a lagging frame even in the same render cycle
+            if (ptsUs < masterPtsUs - frameDurUs) {
+                return false
+            }
+            return true
         }
 
         internal data class AudioHeadClockStep(

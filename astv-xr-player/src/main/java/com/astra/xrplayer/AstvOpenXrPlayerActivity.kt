@@ -10,10 +10,12 @@ import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
@@ -25,6 +27,7 @@ import androidx.activity.ComponentActivity
 import com.astra.astv.core.AstvContract
 import com.astra.astv.core.AstvCoreHeader
 import com.astra.astv.core.AstvDecoderEngine
+import com.astra.astv.core.AstvFramePacingTracker
 import com.astra.astv.core.AstvLaunchParams
 import com.astra.astv.core.AstvPlaybackResult
 import com.astra.astv.core.AstvProjection
@@ -72,9 +75,17 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
     private var baseSurface: Surface? = null
     private var tileSurfaceTextures: Array<SurfaceTexture> = emptyArray()
     private var tileSurfaces: Array<Surface> = emptyArray()
+    private var stCallbackThread: HandlerThread? = null
+    private var stCallbackHandler: Handler? = null
     private val stAvailableSeq = Array(7) { AtomicLong(0L) }
     private val stConsumedSeq = LongArray(7)
+    private val tileDrainedScratch = IntArray(6)
     private val texMatrixScratch = FloatArray(16)
+    private val pacingTracker = AstvFramePacingTracker()
+    private val pacingSummaryLogged = AtomicBoolean(false)
+    private var prevBaseDrops = 0L
+    private var prevTileDrops = 0L
+    private var prevBaseReleased = 0L
 
     private var composeHudHost: ComposeXrHudHost? = null
     @Volatile private var hudVisibleState = false
@@ -323,17 +334,27 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
             stAvailableSeq[i].set(0L)
             stConsumedSeq[i] = 0L
         }
+        prevBaseDrops = 0L
+        prevTileDrops = 0L
+        prevBaseReleased = 0L
+
+        stCallbackHandler = null
+        runCatching { stCallbackThread?.quitSafely() }
+        val cbThread = HandlerThread("AstvStCallback", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        val cbHandler = Handler(cbThread.looper)
+        stCallbackThread = cbThread
+        stCallbackHandler = cbHandler
 
         val bSt = SurfaceTexture(texIds[0]).apply {
             setDefaultBufferSize(header.baseWidth, header.baseHeight)
-            setOnFrameAvailableListener { stAvailableSeq[0].incrementAndGet() }
+            setOnFrameAvailableListener({ stAvailableSeq[0].incrementAndGet() }, cbHandler)
         }
         val bSurf = Surface(bSt)
 
         val tSts = Array(6) { idx ->
             SurfaceTexture(texIds[idx + 1]).apply {
                 setDefaultBufferSize(tileRefW, tileRefH)
-                setOnFrameAvailableListener { stAvailableSeq[idx + 1].incrementAndGet() }
+                setOnFrameAvailableListener({ stAvailableSeq[idx + 1].incrementAndGet() }, cbHandler)
             }
         }
         val tSurfs = Array(6) { idx -> Surface(tSts[idx]) }
@@ -456,14 +477,14 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
 
             // Drain SurfaceTextures BEFORE fillNativeRenderState so consumed sequence numbers strictly
             // gate tile visibility until the newly released BufferQueue frame is latched onto OES.
+            var baseDrainedNow = 0
             baseSurfaceTexture?.let { st ->
                 val targetSeq = stAvailableSeq[0].get()
-                var drained = 0
-                while (stConsumedSeq[0] < targetSeq && drained < 8) {
+                while (stConsumedSeq[0] < targetSeq && baseDrainedNow < 8) {
                     val ok = runCatching { st.updateTexImage() }.isSuccess
                     if (!ok) break
                     stConsumedSeq[0]++
-                    drained++
+                    baseDrainedNow++
                 }
                 st.getTransformMatrix(texMatrixScratch)
                 System.arraycopy(texMatrixScratch, 0, outTexMatrices, 0, 16)
@@ -479,13 +500,53 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
                     stConsumedSeq[seqIdx]++
                     drained++
                 }
+                if (i < tileDrainedScratch.size) {
+                    tileDrainedScratch[i] = drained
+                }
                 st.getTransformMatrix(texMatrixScratch)
                 System.arraycopy(texMatrixScratch, 0, outTexMatrices, seqIdx * 16, 16)
             }
 
+            dec.onRenderFrameConsumed()
             dec.fillNativeRenderState(intsScratch, floatsScratch, stConsumedSeq)
             System.arraycopy(intsScratch, 0, outInts, 0, minOf(intsScratch.size, outInts.size))
             System.arraycopy(floatsScratch, 0, outFloats, 0, minOf(floatsScratch.size, outFloats.size))
+
+            if (dec.isBaseReady() && !dec.isPaused()) {
+                val frameNowNs = System.nanoTime()
+                val baseDropsNow = dec.getBaseSteadyDropCount()
+                val tileDropsNow = dec.getTileSteadyDropCount()
+                val baseDropDelta = (baseDropsNow - prevBaseDrops).coerceAtLeast(0L)
+                val tileDropDelta = (tileDropsNow - prevTileDrops).coerceAtLeast(0L)
+                prevBaseDrops = baseDropsNow
+                prevTileDrops = tileDropsNow
+                val baseReleasedNow = dec.getBaseRenderedFrames()
+                val baseReleasedDelta = (baseReleasedNow - prevBaseReleased).coerceAtLeast(0L)
+                prevBaseReleased = baseReleasedNow
+
+                val coreSlotIdx = dec.getCurrentGazeCoreSlotIndex()
+                val coreReady = coreSlotIdx in 0..5 && intsScratch[4 + coreSlotIdx * 4] != 0
+                val coreDrained = if (coreReady) tileDrainedScratch[coreSlotIdx] else 0
+                val basePts = dec.getBaseLastRenderedPtsUs()
+                val corePts = if (coreReady) dec.getSlotLastRenderedPtsUs(coreSlotIdx) else -1L
+                pacingTracker.onRenderedFrame(
+                    nowNs = frameNowNs,
+                    baseDrained = baseDrainedNow,
+                    coreSlotIdx = coreSlotIdx,
+                    coreReady = coreReady,
+                    coreDrained = coreDrained,
+                    baseLastPtsUs = basePts,
+                    coreLastPtsUs = corePts,
+                    baseCodecDropsDelta = baseDropDelta,
+                    tileCodecDropsDelta = tileDropDelta,
+                    baseReleasedDelta = baseReleasedDelta,
+                )
+                pacingTracker.maybeFormatPeriodicTick(frameNowNs)?.let {
+                    Log.i("AstvPacing", it)
+                }
+            } else {
+                pacingTracker.onPausedOrReset()
+            }
 
             lastEyeTracked = eyeTracked
             lastFpsNow = fpsNow
@@ -601,6 +662,7 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
                 "avgGpuMs=${"%.2f".format(avgGpuMs)} posMs=$posMs durMs=$durMs baseFrames=$baseFrames " +
                 "swaps=$swaps audioLoops=$loops err=$errorMsg"
         )
+        emitPacingSummaryOnce()
 
         releaseDecodersAndSurfaces()
         returnToCaller(
@@ -628,6 +690,9 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
         tileSurfaces = emptyArray()
         tileSurfaceTextures.forEach { runCatching { it.release() } }
         tileSurfaceTextures = emptyArray()
+        stCallbackHandler = null
+        runCatching { stCallbackThread?.quitSafely() }
+        stCallbackThread = null
         runCatching { astvStream?.close() }
         astvStream = null
     }
@@ -693,6 +758,7 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
         mainHandler.removeCallbacks(permTimeoutRunnable)
         composeHudHost?.destroy()
         composeHudHost = null
+        emitPacingSummaryOnce()
         NativeAstvXrBridge.nativeStopSession(true, "activity_destroyed")
         releaseDecodersAndSurfaces()
         if (bridgeBound) {
@@ -700,5 +766,13 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
             bridgeBound = false
         }
         super.onDestroy()
+    }
+
+    private fun emitPacingSummaryOnce() {
+        if (pacingSummaryLogged.compareAndSet(false, true)) {
+            for (line in pacingTracker.formatFinalSummaryLines()) {
+                Log.i("AstvPacing", line)
+            }
+        }
     }
 }

@@ -157,6 +157,7 @@ private:
     static constexpr int kTimerRingSize = 4;
     std::array<GLuint, kTimerRingSize> timerQueries_{};
     std::array<bool, kTimerRingSize> timerInFlight_{};
+    std::array<int, kTimerRingSize> timerAge_{};
     int timerCursor_ = 0;
     bool timerActiveThisFrame_ = false;
     std::vector<uint8_t> hudFlipBuf_;
