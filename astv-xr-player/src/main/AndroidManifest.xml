@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="com.picovr.permission.EYE_TRACKING" />
+    <uses-permission android:name="com.pico.permission.EYE_TRACKING" />
+    <uses-permission android:name="com.picovr.permission.HAND_TRACKING" />
+    <uses-permission android:name="com.pico.permission.HAND_TRACKING" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="com.eriz.astraplayer.permission.ASTV_XR_BRIDGE" />
+
+    <queries>
+        <package android:name="com.eriz.astraplayer" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="Astra XR Engine"
+        android:largeHeap="true"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+        android:usesCleartextTraffic="true"
+        tools:targetApi="35">
+
+        <meta-data android:name="pvr.app.type" android:value="vr" />
+        <meta-data android:name="pvr.display.orientation" android:value="180" />
+        <meta-data android:name="picovr.software.eye_tracking" android:value="1" />
+        <meta-data android:name="handtracking" android:value="1" />
+
+        <activity
+            android:name="com.astra.xrplayer.AstvOpenXrPlayerActivity"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape">
+            <intent-filter>
+                <action android:name="com.eriz.astraplayer.xr.ACTION_PLAY_ASTV" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>
