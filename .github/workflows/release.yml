@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.3.0)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.3.0'
       prerelease:
         description: 'Mark GitHub Release as pre-release'
         required: false
@@ -86,6 +86,12 @@ jobs:
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           fi
 
+      - name: Ensure NDK & CMake for OpenXR native build
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1"
+          fi
+
       - name: Detect signing secrets
         id: sign
         env:
@@ -109,8 +115,9 @@ jobs:
 
       - name: Run unit tests
         run: |
+          python3 -m unittest tools/astv/test_astv_pack.py
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest --stacktrace
+          ./gradlew :astv-core:testDebugUnitTest :astv-xr-player:testDebugUnitTest :app:testDebugUnitTest --stacktrace
 
       - name: Build signed Release APK
         if: steps.sign.outputs.signed == 'true'
@@ -122,13 +129,15 @@ jobs:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
-          ./gradlew :app:assembleRelease \
+          ./gradlew :app:assembleRelease :astv-xr-player:assembleRelease \
             -PversionName="$APP_VERSION" \
             -PversionCode="$APP_VERSION_CODE" \
             --stacktrace
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk \
             "dist/AstraPlayer-${APP_VERSION}-arm64-v8a-release.apk"
+          cp astv-xr-player/build/outputs/apk/release/astv-xr-player-release.apk \
+            "dist/AstraXrPlayer-${APP_VERSION}-arm64-v8a-release.apk"
 
       - name: Build fallback Debug APK (when signing secrets are not yet configured)
         if: steps.sign.outputs.signed != 'true'
@@ -136,13 +145,15 @@ jobs:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
-          ./gradlew :app:assembleDebug \
+          ./gradlew :app:assembleDebug :astv-xr-player:assembleDebug \
             -PversionName="$APP_VERSION" \
             -PversionCode="$APP_VERSION_CODE" \
             --stacktrace
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk \
             "dist/AstraPlayer-${APP_VERSION}-arm64-v8a-debug.apk"
+          cp astv-xr-player/build/outputs/apk/debug/astv-xr-player-debug.apk \
+            "dist/AstraXrPlayer-${APP_VERSION}-arm64-v8a-debug.apk"
 
       - name: Generate SHA-256 checksums
         run: |
@@ -161,14 +172,15 @@ jobs:
           ## Astra Player ${RELEASE_TAG}
 
           - **Target Platform**: PICO OS 6 (\`arm64-v8a\`, \`minSdk = 35\`)
-          - **Application ID**: \`com.eriz.astraplayer\`
+          - **Main Hall Application ID**: \`com.eriz.astraplayer\`
+          - **Dedicated OpenXR ASTV Companion ID**: \`com.eriz.astraplayer.xr\` (signed with the same signature key for IPC bridge handoff)
           - **Version**: \`${APP_VERSION}\` (\`versionCode = ${APP_VERSION_CODE}\`)
           - **Audio Decoders**: AndroidX Media3 + device MediaCodec (default build, without GPLv3 FFmpeg)
           EOF
           if [ "$IS_SIGNED" != "true" ]; then
             cat <<'EOF' >> "$RUNNER_TEMP/release_notes.md"
 
-          > **Note**: This release artifact is a debug-signed preview APK because repository release signing secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) are not configured yet.
+          > **Note**: These release artifacts are debug-signed preview APKs because repository release signing secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) are not configured yet.
           EOF
           fi
 
