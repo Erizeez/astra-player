@@ -44,6 +44,10 @@ constexpr int kBtnDebugToggle = 1 << 2;
 constexpr int kBtnHudToggle = 1 << 3;
 constexpr int kBtnRecenter = 1 << 4;
 constexpr int kBtnPinchHeld = 1 << 5;
+constexpr int kBtnPointerDown = 1 << 6;
+constexpr int kBtnPointerUp = 1 << 7;
+constexpr int kBtnPointerCancel = 1 << 8;
+constexpr int kBtnEmptyTap = 1 << 9;
 
 constexpr float kHudWidthMeters = 1.08f;
 constexpr float kHudHeightMeters = 0.29f;
@@ -211,6 +215,7 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
     XrAction menuAction = XR_NULL_HANDLE;
     XrAction thumbAction = XR_NULL_HANDLE;
     XrAction handPinchAction = XR_NULL_HANDLE;
+    XrAction handPinchReadyAction = XR_NULL_HANDLE;
 
     PFN_xrCreateHandTrackerEXT pfnCreateHandTracker = nullptr;
     PFN_xrDestroyHandTrackerEXT pfnDestroyHandTracker = nullptr;
@@ -249,6 +254,7 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
     bool gazeActionBound = false;
     bool controllerBound = false;
     bool handInteractBound = false;
+    bool handPinchReadyBound = false;
     int64_t chosenEyeFormat = kGlSrgb8Alpha8;
     float outputBits = 8.0f;
     uint32_t eyeRecW = 2592, eyeRecH = 2400;
@@ -647,6 +653,7 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
             makeAction("btn_menu", XR_ACTION_TYPE_BOOLEAN_INPUT, 0, nullptr, menuAction);
             makeAction("thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, 2, subHands, thumbAction);
             makeAction("hand_pinch_val", XR_ACTION_TYPE_FLOAT_INPUT, 2, subHands, handPinchAction);
+            makeAction("hand_pinch_ready", XR_ACTION_TYPE_BOOLEAN_INPUT, 2, subHands, handPinchReadyAction);
 
             auto p = [&](const char* s) -> XrPath {
                 XrPath out = XR_NULL_PATH;
@@ -716,17 +723,38 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
             controllerBound = okPico;
 
             if (extHandInteractionEnabled && aimAction != XR_NULL_HANDLE && handPinchAction != XR_NULL_HANDLE) {
-                std::vector<XrActionSuggestedBinding> handBindings = {
-                    {aimAction, p("/user/hand/left/input/aim/pose")},
-                    {aimAction, p("/user/hand/right/input/aim/pose")},
-                    {handPinchAction, p("/user/hand/left/input/pinch_ext/value")},
-                    {handPinchAction, p("/user/hand/right/input/pinch_ext/value")},
-                };
-                XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-                sb.interactionProfile = p("/interaction_profiles/ext/hand_interaction_ext");
-                sb.countSuggestedBindings = static_cast<uint32_t>(handBindings.size());
-                sb.suggestedBindings = handBindings.data();
-                handInteractBound = XR_SUCCEEDED(xrSuggestInteractionProfileBindings(instance, &sb));
+                if (handPinchReadyAction != XR_NULL_HANDLE) {
+                    std::vector<XrActionSuggestedBinding> handBindingsWithReady = {
+                        {aimAction, p("/user/hand/left/input/aim/pose")},
+                        {aimAction, p("/user/hand/right/input/aim/pose")},
+                        {handPinchAction, p("/user/hand/left/input/pinch_ext/value")},
+                        {handPinchAction, p("/user/hand/right/input/pinch_ext/value")},
+                        {handPinchReadyAction, p("/user/hand/left/input/pinch_ext/ready_ext")},
+                        {handPinchReadyAction, p("/user/hand/right/input/pinch_ext/ready_ext")},
+                    };
+                    XrInteractionProfileSuggestedBinding sbReady{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+                    sbReady.interactionProfile = p("/interaction_profiles/ext/hand_interaction_ext");
+                    sbReady.countSuggestedBindings = static_cast<uint32_t>(handBindingsWithReady.size());
+                    sbReady.suggestedBindings = handBindingsWithReady.data();
+                    if (XR_SUCCEEDED(xrSuggestInteractionProfileBindings(instance, &sbReady))) {
+                        handInteractBound = true;
+                        handPinchReadyBound = true;
+                    }
+                }
+                if (!handInteractBound) {
+                    std::vector<XrActionSuggestedBinding> handBindings = {
+                        {aimAction, p("/user/hand/left/input/aim/pose")},
+                        {aimAction, p("/user/hand/right/input/aim/pose")},
+                        {handPinchAction, p("/user/hand/left/input/pinch_ext/value")},
+                        {handPinchAction, p("/user/hand/right/input/pinch_ext/value")},
+                    };
+                    XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+                    sb.interactionProfile = p("/interaction_profiles/ext/hand_interaction_ext");
+                    sb.countSuggestedBindings = static_cast<uint32_t>(handBindings.size());
+                    sb.suggestedBindings = handBindings.data();
+                    handInteractBound = XR_SUCCEEDED(xrSuggestInteractionProfileBindings(instance, &sb));
+                    handPinchReadyBound = false;
+                }
             }
 
             XrSessionActionSetsAttachInfo att{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
@@ -747,8 +775,8 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                     xrCreateActionSpace(session, &hsi, &handSpaces[h]);
                 }
             }
-            LOGI("Actions bound: eyeGaze=%d controller=%d handInteract=%d handTrack=%d",
-                 gazeActionBound, controllerBound, handInteractBound,
+            LOGI("Actions bound: eyeGaze=%d controller=%d handInteract=%d handPinchReady=%d handTrack=%d",
+                 gazeActionBound, controllerBound, handInteractBound, handPinchReadyBound,
                  (handTrackers[0] != XR_NULL_HANDLE || handTrackers[1] != XR_NULL_HANDLE) ? 1 : 0);
         }
     }
@@ -762,16 +790,25 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
         float hudAnchorY = kHudOffsetY;
         bool prevHudVisible = cfg.showHudOnStart;
 
-        enum class PinchState { IDLE, DEBOUNCING_DOWN, PRESSED };
+        enum class PinchState { IDLE, DEBOUNCING_DOWN, PRESSED, DEBOUNCING_UP };
 
         bool prevTrigDown = false;
+        double trigPressStartSec = 0.0;
+        bool trigLockedHudVisible = false;
+        bool trigLockedHoverValid = false;
+        float trigLockedHoverU = 0.5f;
+        float trigLockedHoverV = 0.5f;
         std::array<PinchState, 2> pinchState = {PinchState::IDLE, PinchState::IDLE};
         std::array<int, 2> pinchDownFrames = {0, 0};
+        std::array<int, 2> pinchUpFrames = {0, 0};
         std::array<double, 2> pinchPressStartSec = {0.0, 0.0};
         std::array<bool, 2> pinchLockedHudVisible = {false, false};
         std::array<bool, 2> pinchLockedHoverValid = {false, false};
         std::array<float, 2> pinchLockedHoverU = {0.5f, 0.5f};
         std::array<float, 2> pinchLockedHoverV = {0.5f, 0.5f};
+        std::array<std::array<float, 3>, 2> pinchStartMidLocal = {{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}};
+        std::array<bool, 2> pinchScrubbing = {false, false};
+        int activePressHand = -1;
         std::array<double, 2> lastHandClickSec = {-10.0, -10.0};
         double lastPinchClickSec = -10.0;
         double lastControllerUseSec = -10.0;
@@ -1091,13 +1128,34 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                 if (controllerUsedNow) {
                     lastControllerUseSec = frameTimeSec;
                 }
-                const bool trigClicked = trigDown && !prevTrigDown;
+                // Hysteresis on analog trigger: engage >0.72, stay held until <0.45
+                float maxTrigVal = 0.0f;
+                if (controllerBound) {
+                    for (int h = 0; h < 2; ++h) {
+                        XrActionStateGetInfo tgi{XR_TYPE_ACTION_STATE_GET_INFO};
+                        tgi.action = triggerAction;
+                        tgi.subactionPath = subHands[h];
+                        XrActionStateFloat tf{XR_TYPE_ACTION_STATE_FLOAT};
+                        if (XR_SUCCEEDED(xrGetActionStateFloat(session, &tgi, &tf)) && tf.isActive) {
+                            maxTrigVal = std::max(maxTrigVal, tf.currentState);
+                        }
+                    }
+                }
+                if (prevTrigDown) {
+                    trigDown = (maxTrigVal >= 0.45f);
+                } else {
+                    trigDown = (maxTrigVal > 0.72f);
+                }
+                const bool trigEdgeDown = trigDown && !prevTrigDown;
+                const bool trigEdgeUp = !trigDown && prevTrigDown;
                 prevTrigDown = trigDown;
 
-                // Poll XR_EXT_hand_interaction pinch analog value (per hand)
+                // Poll XR_EXT_hand_interaction pinch analog value + ready_ext gate (per hand)
                 bool handInteractActive = false;
                 std::array<bool, 2> extPinchActive = {false, false};
                 std::array<float, 2> extPinchVal = {0.0f, 0.0f};
+                std::array<bool, 2> extPinchReadyActive = {false, false};
+                std::array<bool, 2> extPinchReady = {false, false};
                 if (handInteractBound && handPinchAction != XR_NULL_HANDLE) {
                     for (int h = 0; h < 2; ++h) {
                         XrActionStateGetInfo pgi{XR_TYPE_ACTION_STATE_GET_INFO};
@@ -1108,8 +1166,18 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                             handInteractActive = true;
                             extPinchActive[h] = true;
                             extPinchVal[h] = pf.currentState;
-                            if (pf.currentState > 0.62f) {
+                            if (pf.currentState > 0.85f) {
                                 activePointerHand = h;
+                            }
+                        }
+                        if (handPinchReadyBound && handPinchReadyAction != XR_NULL_HANDLE) {
+                            XrActionStateGetInfo rgi{XR_TYPE_ACTION_STATE_GET_INFO};
+                            rgi.action = handPinchReadyAction;
+                            rgi.subactionPath = subHands[h];
+                            XrActionStateBoolean rb{XR_TYPE_ACTION_STATE_BOOLEAN};
+                            if (XR_SUCCEEDED(xrGetActionStateBoolean(session, &rgi, &rb)) && rb.isActive) {
+                                extPinchReadyActive[h] = true;
+                                extPinchReady[h] = (rb.currentState == XR_TRUE);
                             }
                         }
                     }
@@ -1176,10 +1244,11 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                     headPosLocal[2] - std::cos(hudAnchorYawRad) * kHudDistMeters,
                 };
 
+                const std::array<float, 3> hudXAxis = rotateByQuat(qQuad, {1.0f, 0.0f, 0.0f});
                 bool hoverValid = false;
                 float hoverU = 0.5f, hoverV = 0.5f;
                 if (hudNow) {
-                    const std::array<float, 3> xAxis = rotateByQuat(qQuad, {1.0f, 0.0f, 0.0f});
+                    const std::array<float, 3>& xAxis = hudXAxis;
                     const std::array<float, 3> yAxis = rotateByQuat(qQuad, {0.0f, 1.0f, 0.0f});
                     const std::array<float, 3> nAxis = rotateByQuat(qQuad, {0.0f, 0.0f, 1.0f});
                     auto intersectHudRay = [&](const std::array<float, 3>& o, const std::array<float, 3>& d, float& outU, float& outV) -> bool {
@@ -1291,71 +1360,163 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                     hasSmoothHover = false;
                 }
 
-                // 3-state per-hand Pinch State Machine: IDLE -> DEBOUNCING_DOWN -> PRESSED -> COMMIT ON RELEASE
-                bool handPinchClicked = false;
+                // 4-state symmetric-debounce single-owner Pinch State Machine (PICO official XR_EXT_hand_interaction + skeleton dual verification)
                 bool anyPinchHeld = false;
                 const bool handAllowed = (frameTimeSec - lastControllerUseSec) > 0.6;
                 for (int h = 0; h < 2; ++h) {
                     const bool tracked = extPinchActive[h] || handSkeletonActive[h];
-                    const bool rawEngage =
-                        (extPinchActive[h] && extPinchVal[h] >= 0.69f) ||
-                        (handSkeletonActive[h] && idxDist[h] < 0.022f &&
-                         (!extPinchActive[h] || extPinchVal[h] < 0.05f || extPinchVal[h] >= 0.55f));
-                    const bool rawRelease =
-                        !tracked ||
-                        (extPinchActive[h] && handSkeletonActive[h] &&
-                         ((extPinchVal[h] < 0.52f && idxDist[h] > 0.026f) ||
-                          (extPinchVal[h] < 0.64f && idxDist[h] > 0.036f))) ||
-                        (extPinchActive[h] && !handSkeletonActive[h] && extPinchVal[h] < 0.55f) ||
-                        (!extPinchActive[h] && handSkeletonActive[h] && idxDist[h] > 0.030f);
+                    const bool readyOk = (!extPinchReadyActive[h]) || extPinchReady[h];
+                    bool rawEngage = false;
+                    if (extPinchActive[h] && handSkeletonActive[h]) {
+                        rawEngage = readyOk && (
+                            (extPinchVal[h] >= 0.88f && idxDist[h] <= 0.019f) ||
+                            (extPinchVal[h] >= 0.80f && idxDist[h] <= 0.014f)
+                        );
+                    } else if (extPinchActive[h]) {
+                        rawEngage = readyOk && (extPinchVal[h] >= 0.90f);
+                    } else if (handSkeletonActive[h]) {
+                        rawEngage = (idxDist[h] <= 0.014f);
+                    }
+
+                    bool rawRelease = false;
+                    if (!tracked || (extPinchReadyActive[h] && !extPinchReady[h])) {
+                        rawRelease = true;
+                    } else if (extPinchActive[h] && handSkeletonActive[h]) {
+                        rawRelease = (extPinchVal[h] < 0.72f && idxDist[h] > 0.024f) ||
+                                     (extPinchVal[h] < 0.55f) ||
+                                     (idxDist[h] > 0.032f);
+                    } else if (extPinchActive[h]) {
+                        rawRelease = (extPinchVal[h] < 0.68f);
+                    } else {
+                        rawRelease = (idxDist[h] > 0.028f);
+                    }
 
                     switch (pinchState[h]) {
                         case PinchState::IDLE: {
-                            if (handAllowed && rawEngage) {
+                            if (handAllowed && activePressHand == -1 && rawEngage) {
                                 pinchState[h] = PinchState::DEBOUNCING_DOWN;
                                 pinchDownFrames[h] = 1;
+                                pinchUpFrames[h] = 0;
                             }
                             break;
                         }
                         case PinchState::DEBOUNCING_DOWN: {
-                            if (!handAllowed || !rawEngage) {
+                            if (!handAllowed || activePressHand != -1 || !rawEngage) {
                                 pinchState[h] = PinchState::IDLE;
                                 pinchDownFrames[h] = 0;
-                            } else if (++pinchDownFrames[h] >= 2) {
+                            } else if (++pinchDownFrames[h] >= 3) {
                                 pinchState[h] = PinchState::PRESSED;
+                                pinchUpFrames[h] = 0;
+                                activePressHand = h;
                                 pinchPressStartSec[h] = frameTimeSec;
                                 pinchLockedHudVisible[h] = hudNow;
                                 pinchLockedHoverValid[h] = hoverValid;
                                 pinchLockedHoverU[h] = hoverU;
                                 pinchLockedHoverV[h] = hoverV;
+                                pinchStartMidLocal[h] = handPinchMid[h];
+                                pinchScrubbing[h] = false;
                                 activePointerHand = h;
                                 activeHandTrackIdx = h;
                                 anyPinchHeld = true;
-                                LOGI("Pinch press hand=%d ext=%.2f idxMm=%.1f hud=%d hover=%d (%.2f,%.2f)",
-                                     h, extPinchVal[h], idxDist[h] * 1000.0f,
+                                if (hudNow && hoverValid) {
+                                    buttonMask |= kBtnPointerDown;
+                                }
+                                LOGI("Pinch press hand=%d ready=%d ext=%.2f idxMm=%.1f hud=%d hover=%d (%.2f,%.2f)",
+                                     h, readyOk ? 1 : 0, extPinchVal[h], idxDist[h] * 1000.0f,
                                      hudNow ? 1 : 0, hoverValid ? 1 : 0, hoverU, hoverV);
                             }
                             break;
                         }
                         case PinchState::PRESSED: {
-                            if (rawRelease) {
-                                const double holdSec = frameTimeSec - pinchPressStartSec[h];
+                            if (!tracked) {
                                 pinchState[h] = PinchState::IDLE;
                                 pinchDownFrames[h] = 0;
-                                if (handAllowed && tracked && holdSec <= 1.5 &&
-                                    (frameTimeSec - lastHandClickSec[h]) > 0.28 &&
-                                    (frameTimeSec - lastPinchClickSec) > 0.22) {
-                                    handPinchClicked = true;
-                                    lastHandClickSec[h] = frameTimeSec;
-                                    lastPinchClickSec = frameTimeSec;
-                                    if (pinchLockedHudVisible[h] && hudNow) {
-                                        hoverValid = pinchLockedHoverValid[h];
+                                pinchUpFrames[h] = 0;
+                                if (activePressHand == h) activePressHand = -1;
+                                if (pinchLockedHudVisible[h] && pinchLockedHoverValid[h] && hudNow) {
+                                    buttonMask |= kBtnPointerCancel;
+                                }
+                                LOGI("Pinch cancel(lost) hand=%d hud=%d", h, hudNow ? 1 : 0);
+                            } else {
+                                anyPinchHeld = true;
+                                if (pinchLockedHudVisible[h] && pinchLockedHoverValid[h] && hudNow) {
+                                    float dx = (handPinchMid[h][0] - pinchStartMidLocal[h][0]) * hudXAxis[0] +
+                                               (handPinchMid[h][1] - pinchStartMidLocal[h][1]) * hudXAxis[1] +
+                                               (handPinchMid[h][2] - pinchStartMidLocal[h][2]) * hudXAxis[2];
+                                    if (handSkeletonActive[h] && (pinchScrubbing[h] || std::fabs(dx) > 0.018f)) {
+                                        pinchScrubbing[h] = true;
+                                        hoverValid = true;
+                                        hoverU = std::clamp(pinchLockedHoverU[h] + dx * 1.45f, 0.0f, 1.0f);
+                                        hoverV = pinchLockedHoverV[h];
+                                    } else {
+                                        hoverValid = true;
                                         hoverU = pinchLockedHoverU[h];
                                         hoverV = pinchLockedHoverV[h];
                                     }
-                                    LOGI("Pinch commit hand=%d holdMs=%.0f ext=%.2f idxMm=%.1f hover=%d (%.2f,%.2f)",
-                                         h, holdSec * 1000.0, extPinchVal[h], idxDist[h] * 1000.0f,
-                                         hoverValid ? 1 : 0, hoverU, hoverV);
+                                }
+                                if (rawRelease) {
+                                    pinchState[h] = PinchState::DEBOUNCING_UP;
+                                    pinchUpFrames[h] = 1;
+                                }
+                            }
+                            break;
+                        }
+                        case PinchState::DEBOUNCING_UP: {
+                            if (!tracked) {
+                                pinchState[h] = PinchState::IDLE;
+                                pinchDownFrames[h] = 0;
+                                pinchUpFrames[h] = 0;
+                                if (activePressHand == h) activePressHand = -1;
+                                if (pinchLockedHudVisible[h] && pinchLockedHoverValid[h] && hudNow) {
+                                    buttonMask |= kBtnPointerCancel;
+                                }
+                                LOGI("Pinch cancel(up_lost) hand=%d", h);
+                            } else if (!rawRelease) {
+                                pinchState[h] = PinchState::PRESSED;
+                                pinchUpFrames[h] = 0;
+                                anyPinchHeld = true;
+                                if (pinchLockedHudVisible[h] && pinchLockedHoverValid[h] && hudNow) {
+                                    hoverValid = true;
+                                    hoverU = pinchLockedHoverU[h];
+                                    hoverV = pinchLockedHoverV[h];
+                                }
+                            } else if (++pinchUpFrames[h] >= 2) {
+                                const double holdSec = frameTimeSec - pinchPressStartSec[h];
+                                pinchState[h] = PinchState::IDLE;
+                                pinchDownFrames[h] = 0;
+                                pinchUpFrames[h] = 0;
+                                if (activePressHand == h) activePressHand = -1;
+
+                                if (pinchLockedHudVisible[h] && pinchLockedHoverValid[h] && hudNow) {
+                                    if (!pinchScrubbing[h]) {
+                                        hoverValid = true;
+                                        hoverU = pinchLockedHoverU[h];
+                                        hoverV = pinchLockedHoverV[h];
+                                    } else if (handSkeletonActive[h]) {
+                                        float dx = (handPinchMid[h][0] - pinchStartMidLocal[h][0]) * hudXAxis[0] +
+                                                   (handPinchMid[h][1] - pinchStartMidLocal[h][1]) * hudXAxis[1] +
+                                                   (handPinchMid[h][2] - pinchStartMidLocal[h][2]) * hudXAxis[2];
+                                        hoverValid = true;
+                                        hoverU = std::clamp(pinchLockedHoverU[h] + dx * 1.45f, 0.0f, 1.0f);
+                                        hoverV = pinchLockedHoverV[h];
+                                    }
+                                    buttonMask |= kBtnPointerUp;
+                                    LOGI("Pinch up(hud) hand=%d holdMs=%.0f scrub=%d ext=%.2f idxMm=%.1f uv=(%.2f,%.2f)",
+                                         h, holdSec * 1000.0, pinchScrubbing[h] ? 1 : 0,
+                                         extPinchVal[h], idxDist[h] * 1000.0f, hoverU, hoverV);
+                                } else {
+                                    if (handAllowed && tracked && holdSec >= 0.04 && holdSec <= 0.55 &&
+                                        (frameTimeSec - lastHandClickSec[h]) > 0.35 &&
+                                        (frameTimeSec - lastPinchClickSec) > 0.30) {
+                                        buttonMask |= kBtnEmptyTap;
+                                        lastHandClickSec[h] = frameTimeSec;
+                                        lastPinchClickSec = frameTimeSec;
+                                        LOGI("Pinch tap(empty) hand=%d holdMs=%.0f ready=%d ext=%.2f idxMm=%.1f hud=%d",
+                                             h, holdSec * 1000.0, readyOk ? 1 : 0, extPinchVal[h], idxDist[h] * 1000.0f, hudNow ? 1 : 0);
+                                    } else {
+                                        LOGI("Pinch ignore(empty) hand=%d holdMs=%.0f tracked=%d",
+                                             h, holdSec * 1000.0, tracked ? 1 : 0);
+                                    }
                                 }
                             } else {
                                 anyPinchHeld = true;
@@ -1370,10 +1531,43 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                     }
                 }
 
-                if (anyPinchHeld || trigDown) {
+                // Controller trigger press/drag/release state
+                if (trigEdgeDown) {
+                    trigPressStartSec = frameTimeSec;
+                    trigLockedHudVisible = hudNow;
+                    trigLockedHoverValid = hoverValid;
+                    trigLockedHoverU = hoverU;
+                    trigLockedHoverV = hoverV;
+                    if (hudNow && hoverValid) {
+                        buttonMask |= kBtnPointerDown;
+                    }
+                }
+                if (trigDown) {
+                    anyPinchHeld = true;
+                    if (trigLockedHudVisible && trigLockedHoverValid && hudNow && !hoverValid) {
+                        hoverValid = true;
+                        hoverU = trigLockedHoverU;
+                        hoverV = trigLockedHoverV;
+                    }
+                }
+                if (trigEdgeUp) {
+                    const double trigHold = frameTimeSec - trigPressStartSec;
+                    if (trigLockedHudVisible && trigLockedHoverValid && hudNow) {
+                        if (!hoverValid) {
+                            hoverValid = true;
+                            hoverU = trigLockedHoverU;
+                            hoverV = trigLockedHoverV;
+                        }
+                        buttonMask |= kBtnPointerUp;
+                    } else if (trigHold <= 0.65) {
+                        buttonMask |= kBtnEmptyTap;
+                    }
+                }
+
+                if (anyPinchHeld) {
                     buttonMask |= kBtnPinchHeld;
                 }
-                const bool effectiveClick = trigClicked || handPinchClicked;
+                const bool effectiveClick = ((buttonMask & kBtnEmptyTap) != 0);
                 lastHoverValidLog = hoverValid;
 
                 // Pull fresh SurfaceTexture matrices, OES updates & active tile states on GL thread
@@ -1564,6 +1758,7 @@ cleanup:
     if (aimAction != XR_NULL_HANDLE) xrDestroyAction(aimAction);
     if (triggerAction != XR_NULL_HANDLE) xrDestroyAction(triggerAction);
     if (handPinchAction != XR_NULL_HANDLE) xrDestroyAction(handPinchAction);
+    if (handPinchReadyAction != XR_NULL_HANDLE) xrDestroyAction(handPinchReadyAction);
     if (aAction != XR_NULL_HANDLE) xrDestroyAction(aAction);
     if (bAction != XR_NULL_HANDLE) xrDestroyAction(bAction);
     if (xAction != XR_NULL_HANDLE) xrDestroyAction(xAction);

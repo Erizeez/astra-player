@@ -1,6 +1,5 @@
 package com.astra.xrplayer
 
-import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -22,6 +21,7 @@ import android.view.Surface
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.activity.ComponentActivity
 import com.astra.astv.core.AstvContract
 import com.astra.astv.core.AstvCoreHeader
 import com.astra.astv.core.AstvDecoderEngine
@@ -38,7 +38,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
+class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
     companion object {
         private const val TAG = "AstvXrActivity"
         private const val EYE_TRACKING_PERMISSION = "com.picovr.permission.EYE_TRACKING"
@@ -53,6 +53,10 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
         private const val BTN_HUD_TOGGLE = 1 shl 3
         private const val BTN_RECENTER = 1 shl 4
         private const val BTN_PINCH_HELD = 1 shl 5
+        private const val BTN_POINTER_DOWN = 1 shl 6
+        private const val BTN_POINTER_UP = 1 shl 7
+        private const val BTN_POINTER_CANCEL = 1 shl 8
+        private const val BTN_EMPTY_TAP = 1 shl 9
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -72,12 +76,16 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
     private val stConsumedSeq = LongArray(7)
     private val texMatrixScratch = FloatArray(16)
 
-    private val hudController = XrHudController()
+    private var composeHudHost: ComposeXrHudHost? = null
     @Volatile private var hudVisibleState = false
     @Volatile private var tileDebugState = false
-    @Volatile private var showPerfState = true
+    @Volatile private var showPerfState = false
     @Volatile private var activeColorSpace = "P3"
-    private var lastHudInteractionMs = 0L
+    @Volatile private var lastHudInteractionMs = 0L
+    @Volatile private var lastEyeTracked = false
+    @Volatile private var lastFpsNow = 0f
+    @Volatile private var lastGpuMsNow = -1f
+    @Volatile private var lastActiveTilesCount = 0
     private var lastStickSeekMs = 0L
     private var lastStickVolMs = 0L
 
@@ -120,8 +128,27 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
         lastHudInteractionMs = SystemClock.elapsedRealtime()
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        composeHudHost = ComposeXrHudHost(this, root) { action, frac ->
+            val d = decoderEngine ?: return@ComposeXrHudHost
+            Log.i(TAG, "Compose HUD action=$action frac=${"%.2f".format(frac)}")
+            handleHudAction(action, frac, d)
+            lastHudInteractionMs = SystemClock.elapsedRealtime()
+            composeHudHost?.updateState(
+                buildHudSnapshot(
+                    dec = d,
+                    eyeTracked = lastEyeTracked,
+                    fpsNow = lastFpsNow,
+                    gpuMsNow = lastGpuMsNow,
+                    activeTiles = lastActiveTilesCount,
+                ),
+                lastHudInteractionMs,
+            )
+        }.apply {
+            setHudVisible(hudVisibleState)
+        }
         root.addView(
             TextView(this).apply {
+                setBackgroundColor(Color.BLACK)
                 setTextColor(Color.WHITE)
                 textSize = 18f
                 gravity = Gravity.CENTER
@@ -154,7 +181,8 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
         }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_EYE_PERMISSION) {
             mainHandler.removeCallbacks(permTimeoutRunnable)
@@ -370,6 +398,7 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
             if ((buttonMask and BTN_HUD_TOGGLE) != 0) {
                 hudVisibleState = !hudVisibleState
                 NativeAstvXrBridge.nativeSetHudVisible(hudVisibleState)
+                composeHudHost?.setHudVisible(hudVisibleState)
                 lastHudInteractionMs = nowMs
             }
             if ((buttonMask and BTN_RECENTER) != 0) {
@@ -381,24 +410,30 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
                 }
             }
 
-            // Handle trigger click (either click HUD action, or toggle HUD visibility if clicking empty sky)
-            if (triggerClicked) {
+            // Empty-sky tap (or button tap when HUD hidden) toggles Compose HUD visibility
+            if ((buttonMask and BTN_EMPTY_TAP) != 0 || (triggerClicked && (!hudVisibleState || !hoverValid))) {
+                hudVisibleState = !hudVisibleState
+                NativeAstvXrBridge.nativeSetHudVisible(hudVisibleState)
+                composeHudHost?.setHudVisible(hudVisibleState)
                 lastHudInteractionMs = nowMs
-                if (hudVisibleState && hoverValid) {
-                    hudController.notifyClick(hoverU, hoverV, nowMs)
-                    val (action, frac) = hudController.consumeHit(hoverU, hoverV)
-                    Log.i(TAG, "HUD click action=$action frac=${"%.2f".format(frac)} hover=(${"%.2f".format(hoverU)},${"%.2f".format(hoverV)})")
-                    handleHudAction(action, frac, dec)
-                } else {
-                    hudVisibleState = !hudVisibleState
-                    NativeAstvXrBridge.nativeSetHudVisible(hudVisibleState)
-                }
-            } else if ((buttonMask and BTN_PLAY_PAUSE) != 0 && hudVisibleState && hoverValid) {
-                lastHudInteractionMs = nowMs
-                val (action, frac) = hudController.consumeHit(hoverU, hoverV)
-                Log.i(TAG, "HUD click action=$action frac=${"%.2f".format(frac)} hover=(${"%.2f".format(hoverU)},${"%.2f".format(hoverV)})")
-                handleHudAction(action, frac, dec)
+                Log.i(TAG, "Empty tap toggled HUD visible=$hudVisibleState")
             }
+
+            // Inject real Android hover/touch/drag MotionEvents into offscreen Jetpack Compose HUD
+            val pointerDown = (buttonMask and BTN_POINTER_DOWN) != 0
+            val pointerUp = (buttonMask and BTN_POINTER_UP) != 0
+            val pointerCancel = (buttonMask and BTN_POINTER_CANCEL) != 0
+            val pointerHeld = (buttonMask and BTN_PINCH_HELD) != 0
+            composeHudHost?.dispatchPointerFrame(
+                hudVisible = hudVisibleState,
+                hoverValid = hoverValid,
+                u = hoverU,
+                v = hoverV,
+                pointerDown = pointerDown,
+                pointerHeld = pointerHeld,
+                pointerUp = pointerUp,
+                pointerCancel = pointerCancel,
+            )
 
             // Thumbstick left/right = +/- 5s seek; up/down = volume
             if (kotlin.math.abs(thumbX) > 0.65f && (nowMs - lastStickSeekMs) >= 420L) {
@@ -411,11 +446,12 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
                 dec.setVolume(dec.getVolume() + if (thumbY > 0f) 0.08f else -0.08f)
             }
 
-            if (hudVisibleState && hoverValid) {
+            if (hudVisibleState && (hoverValid || pointerHeld)) {
                 lastHudInteractionMs = nowMs
             } else if (hudVisibleState && !dec.isPaused() && (nowMs - lastHudInteractionMs) > HUD_AUTO_HIDE_MS) {
                 hudVisibleState = false
                 NativeAstvXrBridge.nativeSetHudVisible(false)
+                composeHudHost?.setHudVisible(false)
             }
 
             // Drain SurfaceTextures BEFORE fillNativeRenderState so consumed sequence numbers strictly
@@ -451,33 +487,26 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
             System.arraycopy(intsScratch, 0, outInts, 0, minOf(intsScratch.size, outInts.size))
             System.arraycopy(floatsScratch, 0, outFloats, 0, minOf(floatsScratch.size, outFloats.size))
 
+            lastEyeTracked = eyeTracked
+            lastFpsNow = fpsNow
+            lastGpuMsNow = gpuMsNow
             if (hudVisibleState) {
                 var activeTiles = 0
                 for (i in 0 until 6) {
                     if (intsScratch[4 + i * 4] != 0) activeTiles++
                 }
-                hudController.updateState(
-                    HudStateSnapshot(
-                        title = astvHeader?.title ?: launchParams.title,
-                        positionMs = dec.getPositionMs(),
-                        durationMs = dec.getDurationMs(),
-                        paused = dec.isPaused(),
-                        looping = dec.isLooping(),
-                        colorSpace = activeColorSpace,
-                        tileDebug = tileDebugState,
-                        showPerf = showPerfState,
-                        fps = fpsNow,
-                        gpuMs = gpuMsNow,
+                lastActiveTilesCount = activeTiles
+                composeHudHost?.updateState(
+                    buildHudSnapshot(
+                        dec = dec,
                         eyeTracked = eyeTracked,
+                        fpsNow = fpsNow,
+                        gpuMsNow = gpuMsNow,
                         activeTiles = activeTiles,
-                        hotSwaps = dec.getHotSwapCount(),
-                        lastSwapMs = dec.getLastHotSwapMs(),
-                        audioLoops = dec.getAudioLoopCount(),
                         hoverValid = hoverValid,
                         hoverU = hoverU,
                         hoverV = hoverV,
-                        volume = dec.getVolume(),
-                        pinchHeld = (buttonMask and BTN_PINCH_HELD) != 0,
+                        pinchHeld = pointerHeld,
                     ),
                     nowMs,
                 )
@@ -490,8 +519,8 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
         when (action) {
             HudAction.NONE -> Unit
             HudAction.TOGGLE_PLAY_PAUSE -> dec.togglePause()
-            HudAction.SEEK_BACK_10S -> dec.seekRelativeMs(-10_000L)
-            HudAction.SEEK_FWD_10S -> dec.seekRelativeMs(10_000L)
+            HudAction.SEEK_BACK_10S -> dec.seekRelativeMs(-15_000L)
+            HudAction.SEEK_FWD_10S -> dec.seekRelativeMs(15_000L)
             HudAction.SEEK_FRACTION -> dec.seekToMs((dec.getDurationMs().toFloat() * frac).toLong())
             HudAction.TOGGLE_LOOP -> dec.setLooping(!dec.isLooping())
             HudAction.CYCLE_COLOR_SPACE -> {
@@ -515,8 +544,41 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
         }
     }
 
+    private fun buildHudSnapshot(
+        dec: AstvDecoderEngine,
+        eyeTracked: Boolean,
+        fpsNow: Float,
+        gpuMsNow: Float,
+        activeTiles: Int,
+        hoverValid: Boolean = false,
+        hoverU: Float = 0.5f,
+        hoverV: Float = 0.5f,
+        pinchHeld: Boolean = false,
+    ): HudStateSnapshot = HudStateSnapshot(
+        title = astvHeader?.title ?: launchParams.title,
+        positionMs = dec.getPositionMs(),
+        durationMs = dec.getDurationMs(),
+        paused = dec.isPaused(),
+        looping = dec.isLooping(),
+        colorSpace = activeColorSpace,
+        tileDebug = tileDebugState,
+        showPerf = showPerfState,
+        fps = fpsNow,
+        gpuMs = gpuMsNow,
+        eyeTracked = eyeTracked,
+        activeTiles = activeTiles,
+        hotSwaps = dec.getHotSwapCount(),
+        lastSwapMs = dec.getLastHotSwapMs(),
+        audioLoops = dec.getAudioLoopCount(),
+        hoverValid = hoverValid,
+        hoverU = hoverU,
+        hoverV = hoverV,
+        volume = dec.getVolume(),
+        pinchHeld = pinchHeld,
+    )
+
     override fun onNativePullHudRgba(dstBytes: ByteArray): Boolean {
-        return hudController.copyRgbaIfDirty(dstBytes)
+        return composeHudHost?.copyRgbaIfDirty(dstBytes) ?: false
     }
 
     override fun onNativeSessionFinished(
@@ -629,6 +691,8 @@ class AstvOpenXrPlayerActivity : Activity(), XrPlayerNativeCallbacks {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(permTimeoutRunnable)
+        composeHudHost?.destroy()
+        composeHudHost = null
         NativeAstvXrBridge.nativeStopSession(true, "activity_destroyed")
         releaseDecodersAndSurfaces()
         if (bridgeBound) {

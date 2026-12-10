@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.compose.compiler)
 }
 
 val signingPropsFile = rootProject.file("signing.properties")
@@ -58,6 +59,7 @@ android {
 
     buildFeatures {
         prefab = true
+        compose = true
     }
 
     externalNativeBuild {
@@ -105,6 +107,13 @@ dependencies {
     implementation(project(":astv-core"))
     implementation(libs.openxr.loader)
     implementation(libs.androidx.core.ktx)
+
+    implementation(platform("androidx.compose:compose-bom:2025.02.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.activity:activity-compose:1.10.1")
 
     testImplementation(libs.junit)
 }
