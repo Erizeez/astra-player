@@ -848,6 +848,7 @@ void AstvGlRenderer::initTimerQueries() {
     if (pfnGenQueriesEXT_ && pfnBeginQueryEXT_ && pfnEndQueryEXT_ && pfnGetQueryObjectivEXT_ && pfnGetQueryObjectui64vEXT_) {
         pfnGenQueriesEXT_(kTimerRingSize, timerQueries_.data());
         timerInFlight_.fill(false);
+        timerAge_.fill(0);
     } else {
         hasTimerQuery_ = false;
     }
@@ -866,6 +867,7 @@ void AstvGlRenderer::endGpuFrameTimer() {
     if (!timerActiveThisFrame_) return;
     pfnEndQueryEXT_(kTimeElapsedExt);
     timerInFlight_[timerCursor_] = true;
+    timerAge_[timerCursor_] = 0;
     timerCursor_ = (timerCursor_ + 1) % kTimerRingSize;
     timerActiveThisFrame_ = false;
 }
@@ -886,6 +888,13 @@ double AstvGlRenderer::pollCompletedGpuTimeMs() {
                 latestMs = static_cast<double>(ns) / 1.0e6;
             }
             timerInFlight_[i] = false;
+            timerAge_[i] = 0;
+        } else {
+            timerAge_[i]++;
+            if (timerAge_[i] > 16) {
+                timerInFlight_[i] = false;
+                timerAge_[i] = 0;
+            }
         }
     }
     return latestMs;

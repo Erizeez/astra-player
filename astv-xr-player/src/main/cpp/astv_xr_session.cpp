@@ -23,6 +23,7 @@
 
 #define LOG_TAG "AstvXrPlayer"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGP(...) __android_log_print(ANDROID_LOG_INFO, "AstvPacing", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
@@ -154,6 +155,43 @@ void dirToYawPitchDeg(const std::array<float, 3>& dir, float& yawDeg, float& pit
     yawDeg = std::atan2(dir[0], snz) * 57.29578f;
     pitchDeg = std::asin(std::clamp(dir[1], -1.0f, 1.0f)) * 57.29578f;
 }
+
+struct XrPacingRing {
+    std::vector<float> buf;
+    std::vector<float> scratch;
+    size_t cap = 0;
+    size_t count = 0;
+    size_t writeIdx = 0;
+    float maxVal = 0.0f;
+
+    explicit XrPacingRing(size_t capacity)
+        : buf(capacity, 0.0f), scratch(capacity, 0.0f), cap(capacity) {}
+
+    void add(float v) {
+        if (!std::isfinite(v) || v < 0.0f || cap == 0) return;
+        buf[writeIdx] = v;
+        writeIdx = (writeIdx + 1) % cap;
+        if (count < cap) count++;
+        if (v > maxVal) maxVal = v;
+    }
+
+    void reset() {
+        count = 0;
+        writeIdx = 0;
+        maxVal = 0.0f;
+    }
+
+    float percentile(float p) {
+        if (count == 0) return 0.0f;
+        std::copy(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(count), scratch.begin());
+        std::sort(scratch.begin(), scratch.begin() + static_cast<ptrdiff_t>(count));
+        float idx = static_cast<float>(count - 1) * std::clamp(p, 0.0f, 100.0f) / 100.0f;
+        size_t lo = static_cast<size_t>(idx);
+        size_t hi = std::min(lo + 1, count - 1);
+        float frac = idx - static_cast<float>(lo);
+        return scratch[lo] * (1.0f - frac) + scratch[hi] * frac;
+    }
+};
 
 } // namespace
 
@@ -834,6 +872,11 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
         uint32_t latestHudImgIdx = 0;
 
         auto lastLogTime = Clock::now();
+        auto lastPacingLogTime = Clock::now();
+        Clock::time_point prevEndFrameTime{};
+        bool hasPrevEndFrame = false;
+        XrPacingRing sessIntRing(4096), sessGenRing(4096), sessGpuRing(4096);
+        XrPacingRing winIntRing(512), winGenRing(512), winGpuRing(512);
         int64_t windowFrames = 0;
         int64_t totalRendered = 0;
         double gpuSumMs = 0.0;
@@ -911,6 +954,7 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
             XrFrameState fs{XR_TYPE_FRAME_STATE};
             if (XR_FAILED(xrWaitFrame(session, &wi, &fs))) break;
+            const auto tAfterWait = Clock::now();
 
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
             if (XR_FAILED(xrBeginFrame(session, &bi))) break;
@@ -1584,6 +1628,8 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
                     lastGpuMs = static_cast<float>(doneGpuMs);
                     gpuSumMs += doneGpuMs;
                     gpuSamples++;
+                    sessGpuRing.add(lastGpuMs);
+                    winGpuRing.add(lastGpuMs);
                 }
 
                 AstvRenderFrameData fd;
@@ -1711,6 +1757,41 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
             ei.layerCount = static_cast<uint32_t>(layers.size());
             ei.layers = layers.empty() ? nullptr : layers.data();
             if (XR_FAILED(xrEndFrame(session, &ei))) break;
+            const auto tAfterEnd = Clock::now();
+
+            if (fs.shouldRender == XR_TRUE) {
+                float genMs = std::chrono::duration<float, std::milli>(tAfterEnd - tAfterWait).count();
+                if (genMs >= 0.0f && genMs < 500.0f) {
+                    sessGenRing.add(genMs);
+                    winGenRing.add(genMs);
+                }
+                if (hasPrevEndFrame) {
+                    float intMs = std::chrono::duration<float, std::milli>(tAfterEnd - prevEndFrameTime).count();
+                    if (intMs >= 0.0f && intMs < 500.0f) {
+                        sessIntRing.add(intMs);
+                        winIntRing.add(intMs);
+                    }
+                }
+                prevEndFrameTime = tAfterEnd;
+                hasPrevEndFrame = true;
+            }
+
+            double sincePacingLog = std::chrono::duration<double>(tAfterEnd - lastPacingLogTime).count();
+            if (sincePacingLog >= 5.0 && winGenRing.count > 0) {
+                LOGP("ASTV_XR_GEN_TICK n=%zu intP50=%.2f intP95=%.2f intP99=%.2f intMax=%.2f genP50=%.2f genP95=%.2f genP99=%.2f genMax=%.2f gpuN=%zu gpuP50=%.2f gpuP95=%.2f gpuP99=%.2f gpuMax=%.2f",
+                     winGenRing.count,
+                     winIntRing.percentile(50.0f), winIntRing.percentile(95.0f),
+                     winIntRing.percentile(99.0f), winIntRing.maxVal,
+                     winGenRing.percentile(50.0f), winGenRing.percentile(95.0f),
+                     winGenRing.percentile(99.0f), winGenRing.maxVal,
+                     winGpuRing.count,
+                     winGpuRing.percentile(50.0f), winGpuRing.percentile(95.0f),
+                     winGpuRing.percentile(99.0f), winGpuRing.maxVal);
+                winIntRing.reset();
+                winGenRing.reset();
+                winGpuRing.reset();
+                lastPacingLogTime = tAfterEnd;
+            }
 
             double sinceLog = std::chrono::duration<double>(Clock::now() - lastLogTime).count();
             if (sinceLog >= 1.0) {
@@ -1733,6 +1814,17 @@ void AstvXrSession::run(JavaVM* vm, jobject activityGlobalRef, const XrSessionCo
             if (dur > 0.05) finalAvgFps = static_cast<float>(totalRendered / dur);
         }
         if (gpuSamples > 0) finalAvgGpuMs = static_cast<float>(gpuSumMs / static_cast<double>(gpuSamples));
+        if (sessGenRing.count > 0) {
+            LOGP("ASTV_XR_GEN_SUMMARY n=%zu intP50=%.2f intP95=%.2f intP99=%.2f intMax=%.2f genP50=%.2f genP95=%.2f genP99=%.2f genMax=%.2f gpuN=%zu gpuP50=%.2f gpuP95=%.2f gpuP99=%.2f gpuMax=%.2f",
+                 sessGenRing.count,
+                 sessIntRing.percentile(50.0f), sessIntRing.percentile(95.0f),
+                 sessIntRing.percentile(99.0f), sessIntRing.maxVal,
+                 sessGenRing.percentile(50.0f), sessGenRing.percentile(95.0f),
+                 sessGenRing.percentile(99.0f), sessGenRing.maxVal,
+                 sessGpuRing.count,
+                 sessGpuRing.percentile(50.0f), sessGpuRing.percentile(95.0f),
+                 sessGpuRing.percentile(99.0f), sessGpuRing.maxVal);
+        }
     }
 
 cleanup:
