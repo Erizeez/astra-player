@@ -358,6 +358,7 @@ class PlayerController(context: Context) {
     private var astvBridgeStreamHolder: SharedStreamHolder? = null
     private var astvBridgeHttpProxy: LocalVfsHttpProxy? = null
     @Volatile private var lastCompanionFile: VirtualFile? = null
+    @Volatile private var companionHandoffActive = false
     private val companionResultLock = Any()
     private var lastCompanionResultKey: String? = null
 
@@ -1360,6 +1361,7 @@ class PlayerController(context: Context) {
                     } ?: 0L
                 }
                 if (sessionId != openSessionId) return@launch
+                companionHandoffActive = true
                 val launched = AstvXrHandoffController.launchCompanionPlayer(
                     context = appContext,
                     fileUri = file.uri,
@@ -1374,6 +1376,7 @@ class PlayerController(context: Context) {
                     httpProxy = proxy,
                 )
                 if (!launched) {
+                    companionHandoffActive = false
                     previewManager.setPausedForOpening(false)
                 }
             }
@@ -2697,6 +2700,7 @@ class PlayerController(context: Context) {
     }
 
     fun onCompanionAstvPlaybackResult(result: AstvPlaybackResult) {
+        companionHandoffActive = false
         previewManager.setPausedForOpening(false)
         val dedupSig = "${result.mediaKey}:${result.lastPositionMs}:${result.exitReason}"
         synchronized(companionResultLock) {
@@ -2728,6 +2732,13 @@ class PlayerController(context: Context) {
         }
     }
 
+    fun onHostActivityResumed() {
+        if (companionHandoffActive) {
+            companionHandoffActive = false
+            previewManager.setPausedForOpening(false)
+        }
+    }
+
     fun debugLaunchLocalAstv(fileUri: String, forceBridgeHttp: Boolean, autoExitSec: Int, showHudOnStart: Boolean = false) {
         val cleanPath = fileUri.removePrefix("file://")
         val f = java.io.File(cleanPath)
@@ -2743,7 +2754,8 @@ class PlayerController(context: Context) {
         lastCompanionFile = vf
         val mediaKey = AstraDatabase.buildMediaKey(vf.uri, vf.sizeBytes)
         previewManager.setPausedForOpening(true)
-        AstvXrHandoffController.launchCompanionPlayer(
+        companionHandoffActive = true
+        val launched = AstvXrHandoffController.launchCompanionPlayer(
             context = appContext,
             fileUri = vf.uri,
             protocol = SourceProtocol.LOCAL,
@@ -2759,6 +2771,10 @@ class PlayerController(context: Context) {
             autoExitSec = autoExitSec,
             showHudOnStart = showHudOnStart,
         )
+        if (!launched) {
+            companionHandoffActive = false
+            previewManager.setPausedForOpening(false)
+        }
     }
 
     companion object {

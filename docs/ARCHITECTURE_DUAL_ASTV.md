@@ -4,7 +4,7 @@
 
 - **`:app` (`com.eriz.astraplayer`)** — Spatial Home Hall, SMB2/WebDAV/DLNA library UI, `LocalVfsHttpProxy`, and `AstvStreamBridgeService` (`BIND_IMPORTANT`). Hands off `.astv` playback via `AstvXrHandoffController` when `:astv-xr-player` is installed, keeping `AstvNativeEngine` + `AstvEglFeatherPipeline` as local fallback.
 - **`:astv-core`** — Shared ASTV v1 container parser (`AstvCoreContainer.kt`), predictive tile scheduler (`AstvCoreTileScheduler.kt`), multi-slot HEVC MediaCodec engine (`AstvDecoderEngine.kt`), and 4-class × 5-stage latency tracker (`AstvLatencyTracker.kt`).
-- **`:astv-xr-player` (`com.eriz.astraplayer.xr`)** — Dedicated native OpenXR / EGL / OpenGL ES 3.2 foveated dome renderer (`astv_xr_session.cpp`, `astv_gl_renderer.cpp`), eye-tracked hardware swapchain (`3840x3552` foveated L3), PICO hand pinch 3-state machine, and `XrHudController`.
+- **`:astv-xr-player` (`com.eriz.astraplayer.xr`)** — Dedicated native OpenXR / EGL / OpenGL ES 3.2 foveated dome renderer (`astv_xr_session.cpp`, `astv_gl_renderer.cpp`), eye-tracked hardware swapchain (`3840x3552` foveated L3), 4-state symmetric-debounce PICO hand interaction (`XR_EXT_hand_interaction` `ready_ext` + skeleton dual verification), and Jetpack Compose offscreen HUD (`ComposeXrHudHost`) matching `:app`'s PICO OS 6 `UnifiedPlayerControlCard`.
 
 ## 2. ASTV v1 Binary Container Layout
 
@@ -25,7 +25,7 @@
 
 Offline analysis:
 ```bash
-python tools/analyze_astv_latency.py --logcat --serial <DEVICE_SERIAL>
+python tools/analyze_astv_latency.py --logcat --serial PB3210MGLC030672B
 python tools/analyze_astv_latency.py --file new_run.log --baseline old_run.log
 ```
 
@@ -33,7 +33,7 @@ python tools/analyze_astv_latency.py --file new_run.log --baseline old_run.log
 
 ```bash
 # Unit & tool regression tests
-./gradlew :astv-core:testDebugUnitTest :app:testDebugUnitTest
+./gradlew :astv-core:testDebugUnitTest :astv-xr-player:testDebugUnitTest :app:testDebugUnitTest
 python -m unittest tools/astv/test_astv_pack.py
 
 # Build both APKs & install on connected PICO headset
