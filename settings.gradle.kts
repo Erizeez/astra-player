@@ -30,3 +30,5 @@ dependencyResolutionManagement {
 rootProject.name = "AstraPlayer"
 
 include(":app")
+include(":astv-core")
+include(":astv-xr-player")
