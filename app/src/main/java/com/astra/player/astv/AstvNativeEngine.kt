@@ -6,6 +6,7 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.PlaybackParams
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -49,10 +50,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
+import kotlin.math.min
 
 /**
  * Native Route-A Ultimate Playback Engine for single-file `.astv` (Astra Spatial Tiled Video):
@@ -121,6 +124,8 @@ class AstvNativeEngine(
         var lastRenderedPtsUs: Long = -1L
         @Volatile
         var swapGen: Long = 0L
+        /** Synchronously updated on engineThread when this generation's first frame is released to Surface. */
+        var releasedFirstFrameGen: Long = -1L
         @Volatile
         var firstFrameRendered: Boolean = false
         @Volatile
@@ -138,6 +143,8 @@ class AstvNativeEngine(
         @Volatile
         var lastDriftMs: Long = 0L
         var seekTargetPtsUs: Long = -1L
+        val codecLock = Any()
+        val flushing = AtomicBoolean(false)
     }
 
     private val baseSlot = VideoSlotState(isBase = true, slotIndex = -1)
@@ -150,8 +157,12 @@ class AstvNativeEngine(
     private var audioFeedFrameIdx: Int = 0
     private var audioStartPtsUs: Long = 0L
     private var audioClockAnchored: Boolean = false
+    private var audioStartPtsAnchored: Boolean = false
+    private var audioSeekSkipBeforePtsUs: Long = 0L
+    private var audioTrackPaused: Boolean = true
     private var audioFramesWritten: Long = 0L
     private var audioSampleRate: Int = 48000
+    private var audioHeadOrigin: Long = 0L
     private var lastAudioHead: Long = 0L
     private var lastAudioHeadAdvanceMs: Long = 0L
     private var pendingPcmBytes: ByteArray? = null
@@ -167,6 +178,9 @@ class AstvNativeEngine(
     private val sessionGen = AtomicLong(0L)
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "AstvLifecycle").apply { isDaemon = true }
+    }
+    private val codecFlushExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "AstvCodecFlush").apply { isDaemon = true }
     }
     @Volatile
     private var startupCurtainRevealed: Boolean = false
@@ -186,6 +200,8 @@ class AstvNativeEngine(
     private var tilesFrozen: Boolean = false
     @Volatile
     private var featherEnabled: Boolean = true
+    @Volatile
+    private var debugOverlayEnabled: Boolean = false
     @Volatile
     private var isScrubbingFlag: Boolean = false
     private var wasPlayingBeforeScrub: Boolean = false
@@ -328,10 +344,15 @@ class AstvNativeEngine(
                     hmdPitchDeg = initGaze.hmdPitchDeg,
                 )
                 val nowWall = SystemClock.elapsedRealtime()
+                baseSlot.releasedFirstFrameGen = -1L
+                baseSlot.lastRenderedPtsUs = -1L
+                baseSlot.flushing.set(false)
                 for (i in 0 until activeSlotCount) {
                     val slot = tileSlots[i]
                     slot.tileId = initSchedule.slotTileIds[i]
                     slot.trackId = initSchedule.slotTrackIds[i] ?: -1
+                    slot.releasedFirstFrameGen = -1L
+                    slot.flushing.set(false)
                     slot.firstFrameRendered = false
                     slot.switchStartedAtMs = nowWall
                     slot.ioReadyAtMs = 0L
@@ -389,10 +410,24 @@ class AstvNativeEngine(
         }
     }
 
+    private fun shouldUseMidRing(header: AstvFileHeader): Boolean =
+        header.isLaplacianResidual && !(header.fpsNum > 65 && activeSlotCount >= 6)
+
+    private fun baseSurfaceDims(header: AstvFileHeader): Pair<Int, Int> {
+        val fullW = header.baseWidth.coerceAtLeast(1920)
+        val fullH = header.baseHeight.coerceAtLeast(1080)
+        return if (header.isLaplacianResidual && header.fpsNum > 65 && activeSlotCount >= 6) {
+            min(fullW, 3840) to min(fullH, 960)
+        } else {
+            fullW to fullH
+        }
+    }
+
     private fun createRenderSurfaces(header: AstvFileHeader) {
+        val (baseOutW, baseOutH) = baseSurfaceDims(header)
         val bSrt = SurfaceRenderTexture(
-            width = header.baseWidth.coerceAtLeast(1920),
-            height = header.baseHeight.coerceAtLeast(1080),
+            width = baseOutW,
+            height = baseOutH,
         ).apply { toGlobal() }
         if (!bSrt.valid) error("Failed to create base SurfaceRenderTexture")
         baseSrt = bSrt
@@ -401,14 +436,14 @@ class AstvNativeEngine(
         val tileW = header.tiles.firstOrNull()?.spec?.width?.coerceAtLeast(1024) ?: 3072
         val tileH = header.tiles.firstOrNull()?.spec?.height?.coerceAtLeast(1024) ?: 2304
         val midH = (tileH / 2).coerceAtLeast(256)
-        val isLaplacian = header.isLaplacianResidual
+        val useMidRing = shouldUseMidRing(header)
         for (i in 0 until activeSlotCount) {
             val tSrt = SurfaceRenderTexture(width = tileW, height = tileH).apply { toGlobal() }
             if (!tSrt.valid) error("Failed to create tile[$i] SurfaceRenderTexture")
             tileSrts[i] = tSrt
             tileOutputSurfaces[i] = tSrt.acquireSurface() ?: error("Failed to acquire tile[$i] Surface")
 
-            if (isLaplacian) {
+            if (useMidRing) {
                 val mSrt = SurfaceRenderTexture(width = tileW, height = midH).apply { toGlobal() }
                 if (!mSrt.valid) error("Failed to create midTile[$i] SurfaceRenderTexture")
                 midTileSrts[i] = mSrt
@@ -421,10 +456,11 @@ class AstvNativeEngine(
         val tileW = header.tiles.firstOrNull()?.spec?.width?.coerceAtLeast(1024) ?: 3072
         val tileH = header.tiles.firstOrNull()?.spec?.height?.coerceAtLeast(1024) ?: 2304
         val isLaplacian = header.isLaplacianResidual
+        val useMidRing = shouldUseMidRing(header)
         val outList = (0 until activeSlotCount).map {
             tileOutputSurfaces[it] ?: error("Missing tile[$it] surface")
         }
-        val midOutList = if (isLaplacian) {
+        val midOutList = if (useMidRing) {
             (0 until activeSlotCount).map { midTileOutputSurfaces[it] ?: error("Missing midTile[$it] surface") }
         } else {
             emptyList()
@@ -445,6 +481,11 @@ class AstvNativeEngine(
             laplacianSqrtCompanded = header.isLaplacianSqrtCompanded,
             laplacianAbsoluteLuma = header.isLaplacianAbsoluteLuma,
             is360Base = header.projection == com.astra.player.model.VideoProjection.EQUIRECT_360,
+            hdrMode = when {
+                header.isHlg -> AstvEglFeatherPipeline.HDR_MODE_HLG
+                header.isPq -> AstvEglFeatherPipeline.HDR_MODE_PQ
+                else -> AstvEglFeatherPipeline.HDR_MODE_SDR
+            },
         ).also { p ->
             for (i in 0 until activeSlotCount) {
                 val slot = tileSlots[i]
@@ -473,7 +514,7 @@ class AstvNativeEngine(
                             mainHandler.post {
                                 if (activeHeader != null && slot.swapGen == renderedGen && slot.tileId != null && startupCurtainRevealed) {
                                     tileEntities.getOrNull(i)?.enabled = tilesVisible
-                                    if (isLaplacian) {
+                                    if (useMidRing) {
                                         tileEntities.getOrNull(i + MID_ENTITY_OFFSET)?.enabled = tilesVisible
                                     }
                                 }
@@ -483,6 +524,9 @@ class AstvNativeEngine(
                 }
             }
         }
+        val frameDurUs = (1_000_000L * header.fpsDen) / header.fpsNum.coerceAtLeast(1)
+        pipe.setFrameDurationUs(frameDurUs)
+        pipe.setDebugOverlayEnabled(debugOverlayEnabled)
         eglPipeline = pipe
 
         pipe.updateGazeMask(
@@ -498,7 +542,7 @@ class AstvNativeEngine(
         for (i in 0 until activeSlotCount) {
             val tid = tileSlots[i].tileId ?: continue
             val info = header.tileById[tid] ?: continue
-            val midSpec = if (header.isLaplacianResidual) info.toMidRingSpec() else null
+            val midSpec = if (useMidRing) info.toMidRingSpec() else null
             val gen = pipe.beginHotSwap(
                 slotIndex = i,
                 spec = info.spec,
@@ -571,7 +615,7 @@ class AstvNativeEngine(
 
         // Bind concentric 22.76 PPD Mid-Ring entity FIRST so its material/entity creation order
         // precedes Fovea (keeping Fovea strictly on top even inside the 19..26 deg transition ring).
-        if (header.isLaplacianResidual) {
+        if (shouldUseMidRing(header)) {
             val midEnt = tileEntities.getOrNull(slotIdx + MID_ENTITY_OFFSET)
             val midSrt = midTileSrts.getOrNull(slotIdx)
             val info = header.tileById[spec.id]
@@ -765,13 +809,16 @@ class AstvNativeEngine(
         val bufInfo = MediaCodec.BufferInfo()
         val audioBufInfo = MediaCodec.BufferInfo()
         val shouldLoop = header.durationUs <= 60_000_000L
+        val frameDurUs = (1_000_000L * header.fpsDen) / header.fpsNum.coerceAtLeast(1)
+        val lockstepLeadUs = (frameDurUs / 4L).coerceIn(2_000L, 4_000L)
 
         try {
+            val warmupStartMs = SystemClock.elapsedRealtime()
             initCodecs(header)
             val startGop = header.findGopForPts(initialStartUs)
             resetAllSlotsForGop(header, startGop, initialStartUs, flushCodecs = false)
 
-            // Wait briefly for initial GOP to arrive in cache (fast over both Local & SMB!)
+            // Phase 1: Wait briefly for initial GOP to arrive in cache (fast over both Local & SMB!)
             val waitDeadline = SystemClock.elapsedRealtime() + 5_000L
             while (running.get() && sessionGen.get() == expectedGen && SystemClock.elapsedRealtime() < waitDeadline) {
                 val cached = gopCache[startGop]
@@ -784,27 +831,51 @@ class AstvNativeEngine(
                 Thread.sleep(10L)
             }
 
-            // Start-barrier pre-decode: prime base + all tile slots to initial frame while curtain stays closed!
+            // Phase 2: Pre-decode base + all active tile slots to initial frame while curtain stays closed!
             primeSlotsToTargetPts(header, initialStartUs, bufInfo, maxWaitMs = 1_500L)
 
-            // Atomic Startup Curtain: wait briefly (<= 800ms) for EGL Base + >= 4 Tiles to finish GPU upload
-            val requiredReadyTiles = activeSlotCount.coerceAtMost(4)
-            val curtainDeadline = SystemClock.elapsedRealtime() + 800L
+            // Phase 3: Full Pre-Roll Warmup Gate — pre-buffer up to 3 GOPs, prime 6/6 Tile GPU surfaces,
+            // feed codec DPBs, and pre-fill initial AudioTrack PCM before revealing and starting playback clock!
+            val prebufferGopCount = header.gopCount.coerceAtMost(3)
+            val requiredReadyTiles = activeSlotCount
+            val curtainDeadline = SystemClock.elapsedRealtime() + 1_200L
             while (running.get() && sessionGen.get() == expectedGen) {
                 pumpVideoSlotInput(header, baseSlot, shouldLoop)
-                dequeueVideoSlotOutput(baseSlot, initialStartUs, bufInfo, isPlaying = false)
-                releaseDueOutput(baseSlot, initialStartUs + PTS_LOCKSTEP_LEAD_US, initialStartUs, playingNow = false)
+                dequeueVideoSlotOutput(baseSlot, initialStartUs, bufInfo, isPlaying = false, frameDurUs = frameDurUs)
+                releaseDueOutput(baseSlot, initialStartUs + lockstepLeadUs, initialStartUs, playingNow = false, frameDurUs = frameDurUs)
                 for (i in 0 until activeSlotCount) {
                     val slot = tileSlots[i]
                     pumpVideoSlotInput(header, slot, shouldLoop)
-                    dequeueVideoSlotOutput(slot, initialStartUs, bufInfo, isPlaying = false)
-                    releaseDueOutput(slot, initialStartUs + PTS_LOCKSTEP_LEAD_US, initialStartUs, playingNow = false)
+                    dequeueVideoSlotOutput(slot, initialStartUs, bufInfo, isPlaying = false, frameDurUs = frameDurUs)
+                    releaseDueOutput(slot, initialStartUs + lockstepLeadUs, initialStartUs, playingNow = false, frameDurUs = frameDurUs)
+                }
+                if (header.hasAudio && audioFramesWritten < 2048L) {
+                    pumpAudio(header, audioBufInfo, shouldLoop)
                 }
                 val baseReady = eglPipeline?.isBaseFrameReady() == true
                 val readyTiles = (0 until activeSlotCount).count { tileSlots[it].firstFrameRendered }
-                if ((baseReady && readyTiles >= requiredReadyTiles) ||
-                    SystemClock.elapsedRealtime() >= curtainDeadline
+                var cachedPrebufferGops = 0
+                for (delta in 0 until prebufferGopCount) {
+                    val gIdx = if (shouldLoop) (startGop + delta) % header.gopCount else (startGop + delta)
+                    if (gIdx in 0 until header.gopCount &&
+                        gopCache[gIdx]?.containsKey(AstvFileHeader.TRACK_BASE_VIDEO) == true
+                    ) {
+                        cachedPrebufferGops++
+                    }
+                }
+                val audioReady = !header.hasAudio || audioFramesWritten > 0L
+                val timedOut = SystemClock.elapsedRealtime() >= curtainDeadline
+                if ((baseReady && readyTiles >= requiredReadyTiles && cachedPrebufferGops >= prebufferGopCount && audioReady) ||
+                    timedOut
                 ) {
+                    val elapsedWarmupMs = SystemClock.elapsedRealtime() - warmupStartMs
+                    Log.i(
+                        TAG,
+                        "Startup warmup ready: gopCache=$cachedPrebufferGops/$prebufferGopCount " +
+                            "(total=${gopCache.size}), readyTiles=$readyTiles/$activeSlotCount, " +
+                            "baseReady=$baseReady, audioPreFilled=${audioFramesWritten}f, " +
+                            "timedOut=$timedOut, elapsed=${elapsedWarmupMs}ms",
+                    )
                     break
                 }
                 Thread.sleep(6L)
@@ -815,14 +886,14 @@ class AstvNativeEngine(
             // Atomically reveal Base + all ready Fovea/Mid-Ring shells in a SINGLE UI frame!
             startupCurtainRevealed = true
             baseFirstFrameNotified = true
-            val isLap = header.isLaplacianResidual
+            val useMidRing = shouldUseMidRing(header)
             mainHandler.post {
                 if (sessionGen.get() == expectedGen && activeHeader != null) {
                     baseEntity?.enabled = true
                     for (i in 0 until activeSlotCount) {
                         val show = tilesVisible && tileSlots[i].firstFrameRendered
                         tileEntities.getOrNull(i)?.enabled = show
-                        if (isLap) {
+                        if (useMidRing) {
                             tileEntities.getOrNull(i + MID_ENTITY_OFFSET)?.enabled = show
                         }
                     }
@@ -840,8 +911,10 @@ class AstvNativeEngine(
             var lastGazeCheckMs = 0L
             var lastDiagMs = 0L
             var lastLogMs = 0L
+            var barrierTargetPtsUs = -1L
+            var barrierStartMs = 0L
+            var lastPeripheralSwapMs = 0L
             var wasPlaying = false
-            var audioPaused = true
 
             while (running.get()) {
                 val nowMs = SystemClock.elapsedRealtime()
@@ -874,22 +947,28 @@ class AstvNativeEngine(
                     if (!wasPlaying) {
                         wasPlaying = true
                         lastWallNs = nowNs
-                        if (audioPaused) {
-                            runCatching { audioTrack?.play() }
-                            audioPaused = false
-                        }
                         mainHandler.post { onStateChanged(EnginePlaybackState.PLAYING, null) }
+                    }
+                    // Also covers resume right after loop-wrap or in-playback seek (which pause+flush AudioTrack)
+                    if (header.hasAudio && audioTrackPaused) {
+                        val at = audioTrack
+                        if (at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                            runCatching { at.play() }
+                            audioTrackPaused = false
+                        }
                     }
                     val dtUs = ((nowNs - lastWallNs).coerceIn(0L, 100_000_000L) / 1000L * desiredSpeed).toLong()
                     lastWallNs = nowNs
 
                     val at = audioTrack
                     if (header.hasAudio && at != null && abs(desiredSpeed - 1.0f) < 0.005f && audioFramesWritten > 0L) {
-                        val head = at.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                        if (head > lastAudioHead) {
-                            lastAudioHead = head
+                        val rawHead = at.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                        val step = stepAudioPlaybackHead(rawHead, lastAudioHead, audioHeadOrigin)
+                        audioHeadOrigin = step.headOrigin
+                        if (step.advanced) {
+                            lastAudioHead = step.lastHead
                             lastAudioHeadAdvanceMs = nowMs
-                            val audioPts = audioStartPtsUs + (head * 1_000_000L) / audioSampleRate.toLong()
+                            val audioPts = audioStartPtsUs + (step.playedFrames * 1_000_000L) / audioSampleRate.toLong()
                             if (!audioClockAnchored) {
                                 audioClockAnchored = true
                                 masterPtsUs = audioPts
@@ -912,6 +991,7 @@ class AstvNativeEngine(
                     // Handle loop wrap-around cleanly across ALL 5 decoders in the exact same tick!
                     if (masterPtsUs >= header.durationUs) {
                         if (shouldLoop) {
+                            Log.i(TAG, "ASTV loop wrap -> GOP 0 (hasAudio=${header.hasAudio})")
                             masterPtsUs = 0L
                             currentActiveGopIdx = 0
                             synchronized(readerWakeLock) { readerWakeLock.notifyAll() }
@@ -929,9 +1009,9 @@ class AstvNativeEngine(
                 } else {
                     if (wasPlaying) {
                         wasPlaying = false
-                        if (!audioPaused) {
+                        if (!audioTrackPaused) {
                             runCatching { audioTrack?.pause() }
-                            audioPaused = true
+                            audioTrackPaused = true
                         }
                         mainHandler.post { onStateChanged(EnginePlaybackState.PAUSED, null) }
                     }
@@ -945,8 +1025,8 @@ class AstvNativeEngine(
                     synchronized(readerWakeLock) { readerWakeLock.notifyAll() }
                 }
 
-                // 3a. Update 60 Hz circular radial fovea mask on GPU shader
-                if ((nowMs - lastGazeMaskMs) >= 16L) {
+                // 3a. Update 90 Hz circular radial fovea mask on GPU shader
+                if ((nowMs - lastGazeMaskMs) >= 11L) {
                     lastGazeMaskMs = nowMs
                     val gaze = gazeTracker.sampleFlow.value
                     eglPipeline?.updateGazeMask(
@@ -985,6 +1065,7 @@ class AstvNativeEngine(
                         val is360 = header.projection == com.astra.player.model.VideoProjection.EQUIRECT_360
                         for (slotIdx in plan.changedSlots) {
                             val slot = tileSlots[slotIdx]
+                            var isPeripheralSwap = false
                             if (gazeAlreadyCovered && slot.tileId != null) {
                                 val nextInfo = plan.slotTileIds[slotIdx]?.let { header.tileById[it] }
                                 val edgeDistDeg = if (nextInfo != null) {
@@ -992,12 +1073,16 @@ class AstvNativeEngine(
                                 } else {
                                     Float.MAX_VALUE
                                 }
-                                val cooldownMs = if (edgeDistDeg > FOVEAL_URGENT_EDGE_DEG) {
+                                isPeripheralSwap = edgeDistDeg > FOVEAL_URGENT_EDGE_DEG
+                                val cooldownMs = if (isPeripheralSwap) {
                                     PERIPHERAL_SWAP_COOLDOWN_MS
                                 } else {
                                     SLOT_SWAP_COOLDOWN_MS
                                 }
                                 if ((nowMs - slot.switchStartedAtMs) < cooldownMs) {
+                                    continue
+                                }
+                                if (isPeripheralSwap && (nowMs - lastPeripheralSwapMs) < 22L) {
                                     continue
                                 }
                             }
@@ -1012,6 +1097,9 @@ class AstvNativeEngine(
                                 gazeYawDeg = gaze.yawDeg,
                                 gazePitchDeg = gaze.pitchDeg,
                             )
+                            if (isPeripheralSwap) {
+                                lastPeripheralSwapMs = nowMs
+                            }
                             anySwapped = true
                         }
                         if (anySwapped) {
@@ -1032,15 +1120,50 @@ class AstvNativeEngine(
                 }
 
                 // 6. Physical 0-Frame PTS Lockstep Output Release across ALL decoders in ONE pass!
-                dequeueVideoSlotOutput(baseSlot, masterPtsUs, bufInfo, playingNow)
+                dequeueVideoSlotOutput(baseSlot, masterPtsUs, bufInfo, playingNow, frameDurUs)
                 for (i in 0 until activeSlotCount) {
-                    dequeueVideoSlotOutput(tileSlots[i], masterPtsUs, bufInfo, playingNow)
+                    dequeueVideoSlotOutput(tileSlots[i], masterPtsUs, bufInfo, playingNow, frameDurUs)
                 }
 
-                val releaseThresholdUs = masterPtsUs + PTS_LOCKSTEP_LEAD_US
-                releaseDueOutput(baseSlot, releaseThresholdUs, masterPtsUs, playingNow)
-                for (i in 0 until activeSlotCount) {
-                    releaseDueOutput(tileSlots[i], releaseThresholdUs, masterPtsUs, playingNow)
+                val releaseThresholdUs = masterPtsUs + lockstepLeadUs
+                val halfFrameUs = (frameDurUs / 2L).coerceIn(4_000L, 8_000L)
+                var holdSteadyRelease = false
+                if (playingNow && baseSlot.pendingOutIdx >= 0 && baseSlot.pendingOutPtsUs <= releaseThresholdUs) {
+                    val targetPts = baseSlot.pendingOutPtsUs
+                    var allSteadyReady = true
+                    for (i in 0 until activeSlotCount) {
+                        val s = tileSlots[i]
+                        if (s.trackId >= 2 && s.firstFrameRendered && s.codec != null && s.seekTargetPtsUs < 0L) {
+                            if (s.pendingOutIdx < 0 || s.pendingOutPtsUs > targetPts + halfFrameUs) {
+                                allSteadyReady = false
+                                break
+                            }
+                        }
+                    }
+                    if (!allSteadyReady) {
+                        if (barrierTargetPtsUs != targetPts) {
+                            barrierTargetPtsUs = targetPts
+                            barrierStartMs = nowMs
+                        }
+                        if ((nowMs - barrierStartMs) < LOCKSTEP_BARRIER_MAX_WAIT_MS) {
+                            holdSteadyRelease = true
+                        }
+                    }
+                }
+                if (holdSteadyRelease) {
+                    // Never stall hot-swapping tiles waiting for their first frame!
+                    for (i in 0 until activeSlotCount) {
+                        val s = tileSlots[i]
+                        if (!s.firstFrameRendered) {
+                            releaseDueOutput(s, releaseThresholdUs, masterPtsUs, playingNow, frameDurUs)
+                        }
+                    }
+                } else {
+                    barrierTargetPtsUs = -1L
+                    releaseDueOutput(baseSlot, releaseThresholdUs, masterPtsUs, playingNow, frameDurUs)
+                    for (i in 0 until activeSlotCount) {
+                        releaseDueOutput(tileSlots[i], releaseThresholdUs, masterPtsUs, playingNow, frameDurUs)
+                    }
                 }
 
                 // 7. Periodic diagnostics UI & logcat
@@ -1067,7 +1190,7 @@ class AstvNativeEngine(
                     val s = tileSlots[it]
                     s.trackId >= 2 && !s.firstFrameRendered
                 }
-                Thread.sleep(if (anyHotCatchup) 1L else if (playingNow) 4L else 12L)
+                LockSupport.parkNanos(if (holdSteadyRelease) 400_000L else if (anyHotCatchup) 800_000L else if (playingNow) 1_500_000L else 10_000_000L)
             }
         } catch (t: Throwable) {
             if (running.get()) {
@@ -1088,6 +1211,7 @@ class AstvNativeEngine(
             height = header.baseHeight,
             csd0 = header.codecConfigs[AstvFileHeader.TRACK_BASE_VIDEO],
             surface = baseDecoderSurface,
+            colorTransfer = header.colorTransfer,
         )
 
         // 2. Up to 6 uniform-resolution Tile HEVC hardware decoders (4 primary + 2 directional pre-warm)
@@ -1099,7 +1223,7 @@ class AstvNativeEngine(
             val slot = tileSlots[i]
             val csd = header.codecConfigs.getOrNull(slot.trackId) ?: defaultTileCsd
             try {
-                slot.codec = createHevcDecoder(tileW, tileH, csd, inSurf)
+                slot.codec = createHevcDecoder(tileW, tileH, csd, inSurf, header.colorTransfer)
             } catch (t: Throwable) {
                 if (i >= 4) {
                     // Graceful fallback if device VPU caps concurrent HEVC instances below 6
@@ -1150,19 +1274,63 @@ class AstvNativeEngine(
                 .build().apply {
                     setVolume(desiredVolume)
                 }
+            audioTrackPaused = true
+            audioHeadOrigin = 0L
+            lastAudioHead = 0L
+            audioFramesWritten = 0L
+            audioClockAnchored = false
+            audioStartPtsAnchored = false
+            audioSeekSkipBeforePtsUs = 0L
+            audioStartPtsUs = 0L
+            pendingPcmBytes = null
+            pendingPcmOffset = 0
+            pendingPcmRemaining = 0
         }
     }
 
-    private fun createHevcDecoder(width: Int, height: Int, csd0: ByteArray, surface: Surface): MediaCodec {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
-            if (csd0.isNotEmpty()) {
-                setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+    private fun createHevcDecoder(
+        width: Int,
+        height: Int,
+        csd0: ByteArray,
+        surface: Surface,
+        colorTransfer: String = AstvFileHeader.COLOR_TRANSFER_SDR_BT709,
+    ): MediaCodec {
+        fun buildFormat(includeLowLatencyHints: Boolean): MediaFormat =
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
+                if (csd0.isNotEmpty()) {
+                    setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                }
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * height).coerceAtLeast(2 * 1024 * 1024))
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time priority
+                if (includeLowLatencyHints) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, 180)
+                }
+                val isPq = colorTransfer.equals(AstvFileHeader.COLOR_TRANSFER_PQ_BT2020, ignoreCase = true)
+                val isHlg = colorTransfer.equals(AstvFileHeader.COLOR_TRANSFER_HLG_BT2020, ignoreCase = true)
+                if (isPq || isHlg) {
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    setInteger(
+                        MediaFormat.KEY_COLOR_TRANSFER,
+                        if (isPq) MediaFormat.COLOR_TRANSFER_ST2084 else MediaFormat.COLOR_TRANSFER_HLG,
+                    )
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                }
             }
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * height).coerceAtLeast(2 * 1024 * 1024))
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time priority
+        val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+        val preferredFormat = buildFormat(includeLowLatencyHints = true)
+        val configured = runCatching {
+            codec.configure(preferredFormat, surface, null, 0)
+        }.onFailure { err ->
+            Log.w(TAG, "HEVC low-latency/operating-rate hints rejected (${width}x${height}); retrying base format: ${err.message}")
+            runCatching { codec.reset() }
+        }.isSuccess
+        if (!configured) {
+            codec.configure(buildFormat(includeLowLatencyHints = false), surface, null, 0)
         }
-        return MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC).apply {
-            configure(format, surface, null, 0)
+        return codec.apply {
             start()
         }
     }
@@ -1212,7 +1380,7 @@ class AstvNativeEngine(
         }
         slot.lastFadeMs = fadeMs
 
-        val midSpec = if (info != null && header.isLaplacianResidual) info.toMidRingSpec() else null
+        val midSpec = if (info != null && shouldUseMidRing(header)) info.toMidRingSpec() else null
         val gen = eglPipeline?.beginHotSwap(
             slotIndex = slotIdx,
             spec = info?.spec,
@@ -1226,6 +1394,7 @@ class AstvNativeEngine(
         ) ?: (slot.swapGen + 1L)
 
         slot.swapGen = gen
+        slot.releasedFirstFrameGen = -1L
         slot.tileId = newTileId
         slot.trackId = newTrackId
         slot.firstFrameRendered = false
@@ -1233,12 +1402,7 @@ class AstvNativeEngine(
         slot.ioReadyAtMs = 0L
         totalSwitches++
 
-        if (slot.pendingOutIdx >= 0) {
-            runCatching { slot.codec?.releaseOutputBuffer(slot.pendingOutIdx, false) }
-            slot.pendingOutIdx = -1
-            slot.pendingOutPtsUs = -1L
-        }
-        runCatching { slot.codec?.flush() }
+        submitAsyncCodecFlush(slot)
 
         if (newTileId == null || newTrackId < 2) {
             mainHandler.postDelayed(
@@ -1270,11 +1434,16 @@ class AstvNativeEngine(
         }
 
         // Choose current GOP (skip to next GOP ONLY when playing & literally on the final frame >93%).
-        // Avoids unnecessary 40-50ms stalls waiting for the next GOP's IDR!
-        val curGop = header.findGopForPts(currentPtsUs)
+        // When paused, anchor hot-swapped tiles strictly to the exact frozen Base frame PTS!
+        val anchorPtsUs = if (!playingNow && baseSlot.lastRenderedPtsUs >= 0L) {
+            baseSlot.lastRenderedPtsUs
+        } else {
+            currentPtsUs
+        }
+        val curGop = header.findGopForPts(anchorPtsUs)
         val gopStartPts = header.gopBasePtsUs[curGop]
         val gopDurUs = (header.gopFrames * 1_000_000L * header.fpsDen) / header.fpsNum
-        val progressInGop = (currentPtsUs - gopStartPts).toFloat() / gopDurUs.coerceAtLeast(1L).toFloat()
+        val progressInGop = (anchorPtsUs - gopStartPts).toFloat() / gopDurUs.coerceAtLeast(1L).toFloat()
         val targetGop = if (playingNow && progressInGop > 0.93f) {
             if (shouldLoop) (curGop + 1) % header.gopCount else (curGop + 1).coerceAtMost(header.gopCount - 1)
         } else {
@@ -1284,7 +1453,31 @@ class AstvNativeEngine(
         slot.feedGopIdx = targetGop
         slot.feedFrameIdx = 0
         slot.needsCsd = true
-        slot.seekTargetPtsUs = currentPtsUs
+        slot.seekTargetPtsUs = anchorPtsUs
+    }
+
+    private fun submitAsyncCodecFlush(slot: VideoSlotState) {
+        if (slot.pendingOutIdx >= 0) {
+            runCatching { slot.codec?.releaseOutputBuffer(slot.pendingOutIdx, false) }
+            slot.pendingOutIdx = -1
+            slot.pendingOutPtsUs = -1L
+        }
+        val codec = slot.codec ?: return
+        if (slot.flushing.compareAndSet(false, true)) {
+            codecFlushExecutor.execute {
+                try {
+                    synchronized(slot.codecLock) {
+                        if (slot.codec === codec) {
+                            runCatching { codec.flush() }
+                        }
+                    }
+                } finally {
+                    if (slot.codec === codec || slot.codec == null) {
+                        slot.flushing.set(false)
+                    }
+                }
+            }
+        }
     }
 
     private fun resetAllSlotsForGop(
@@ -1295,18 +1488,22 @@ class AstvNativeEngine(
     ) {
         val allSlots = listOf(baseSlot) + tileSlots.take(activeSlotCount)
         for (slot in allSlots) {
-            if (slot.pendingOutIdx >= 0) {
-                runCatching { slot.codec?.releaseOutputBuffer(slot.pendingOutIdx, false) }
-                slot.pendingOutIdx = -1
-                slot.pendingOutPtsUs = -1L
-            }
-            if (flushCodecs) {
-                runCatching { slot.codec?.flush() }
+            synchronized(slot.codecLock) {
+                if (slot.pendingOutIdx >= 0) {
+                    runCatching { slot.codec?.releaseOutputBuffer(slot.pendingOutIdx, false) }
+                    slot.pendingOutIdx = -1
+                    slot.pendingOutPtsUs = -1L
+                }
+                if (flushCodecs) {
+                    runCatching { slot.codec?.flush() }
+                    slot.flushing.set(false)
+                }
             }
             slot.feedGopIdx = gopIdx
             slot.feedFrameIdx = 0
             slot.needsCsd = flushCodecs
             slot.seekTargetPtsUs = targetPtsUs
+            slot.releasedFirstFrameGen = -1L
             slot.lastDriftMs = 0L
         }
 
@@ -1317,13 +1514,23 @@ class AstvNativeEngine(
                     audioTrack?.pause()
                     audioTrack?.flush()
                 }
+                audioTrackPaused = true
+                val flushedHead = runCatching {
+                    (audioTrack?.playbackHeadPosition?.toLong() ?: 0L) and 0xFFFFFFFFL
+                }.getOrDefault(0L)
+                audioHeadOrigin = flushedHead
+                lastAudioHead = flushedHead
+            } else {
+                audioHeadOrigin = 0L
+                lastAudioHead = 0L
             }
             audioFeedGopIdx = gopIdx
             audioFeedFrameIdx = 0
-            audioStartPtsUs = targetPtsUs
+            audioStartPtsUs = header.gopBasePtsUs.getOrElse(gopIdx) { targetPtsUs }
+            audioStartPtsAnchored = false
+            audioSeekSkipBeforePtsUs = targetPtsUs
             audioClockAnchored = false
             audioFramesWritten = 0L
-            lastAudioHead = 0L
             lastAudioHeadAdvanceMs = SystemClock.elapsedRealtime()
             pendingPcmBytes = null
             pendingPcmOffset = 0
@@ -1344,13 +1551,14 @@ class AstvNativeEngine(
         val deadline = SystemClock.elapsedRealtime() + maxWaitMs
         val activeSlots = listOf(baseSlot) + tileSlots.take(activeSlotCount).filter { it.trackId >= 2 }
         val shouldLoop = header.durationUs <= 60_000_000L
+        val frameDurUs = (1_000_000L * header.fpsDen) / header.fpsNum.coerceAtLeast(1)
 
         while (running.get() && SystemClock.elapsedRealtime() < deadline) {
             var allPrimed = true
             for (slot in activeSlots) {
                 pumpVideoSlotInput(header, slot, shouldLoop)
                 if (slot.pendingOutIdx < 0) {
-                    dequeueVideoSlotOutput(slot, targetPtsUs, bufInfo, isPlaying = false)
+                    dequeueVideoSlotOutput(slot, targetPtsUs, bufInfo, isPlaying = false, frameDurUs = frameDurUs)
                 }
                 if (slot.pendingOutIdx < 0) {
                     allPrimed = false
@@ -1368,6 +1576,7 @@ class AstvNativeEngine(
                 slot.pendingOutIdx = -1
                 slot.pendingOutPtsUs = -1L
                 slot.seekTargetPtsUs = -1L
+                slot.releasedFirstFrameGen = slot.swapGen
                 slot.lastRenderedPtsUs = pts
                 slot.lastDriftMs = (pts - targetPtsUs) / 1000L
                 if (!slot.isBase) {
@@ -1383,20 +1592,35 @@ class AstvNativeEngine(
     }
 
     private fun pumpVideoSlotInput(header: AstvFileHeader, slot: VideoSlotState, shouldLoop: Boolean) {
+        if (slot.flushing.get()) return
         val codec = slot.codec ?: return
         val tid = slot.trackId
         if (tid < 1) return
 
-        // Avoid getting more than 2 GOPs ahead of active playback (both linear and loop modes)
-        val maxFeedAhead = (currentActiveGopIdx + 2)
-        if (!shouldLoop && slot.feedGopIdx >= header.gopCount) return
-        if (!shouldLoop && slot.feedGopIdx > maxFeedAhead) return
-        if (shouldLoop && header.gopCount > 4) {
-            val aheadGops = (slot.feedGopIdx - currentActiveGopIdx + header.gopCount) % header.gopCount
-            if (aheadGops in 3 until (header.gopCount - 1)) return
+        // Recover automatically if any track lags >= 2 GOPs behind active playback (prevents Base/Tile starvation)
+        if (header.gopCount > 4) {
+            val behindGops = if (shouldLoop) {
+                (currentActiveGopIdx - slot.feedGopIdx + header.gopCount) % header.gopCount
+            } else {
+                (currentActiveGopIdx - slot.feedGopIdx).coerceAtLeast(0)
+            }
+            val halfGops = (header.gopCount / 2).coerceAtLeast(3)
+            if (behindGops in 2..halfGops) {
+                Log.w(TAG, "Slot[${slot.slotIndex}] track=$tid fell $behindGops GOPs behind ($currentActiveGopIdx vs ${slot.feedGopIdx}); snapping catch-up")
+                submitAsyncCodecFlush(slot)
+                slot.feedGopIdx = currentActiveGopIdx
+                slot.feedFrameIdx = 0
+                slot.needsCsd = true
+                slot.seekTargetPtsUs = currentMasterPtsUs.get()
+                return
+            }
         }
 
-        val feedBurst = if (!slot.isBase && !slot.firstFrameRendered) 16 else 4
+        // Only throttle when genuinely ahead of playback (never starve lagging tracks due to modulo wrap!)
+        if (shouldThrottleFeedGop(slot.feedGopIdx, currentActiveGopIdx, header.gopCount, shouldLoop)) return
+
+        val steadyBurst = if (header.fpsNum > 65) 6 else 4
+        val feedBurst = if (!slot.isBase && !slot.firstFrameRendered) 18 else steadyBurst
         repeat(feedBurst) {
             if (slot.needsCsd) {
                 val csd = header.codecConfigs.getOrNull(tid)
@@ -1449,11 +1673,14 @@ class AstvNativeEngine(
         masterPtsUs: Long,
         bufInfo: MediaCodec.BufferInfo,
         isPlaying: Boolean,
+        frameDurUs: Long = 16_667L,
     ) {
+        if (slot.flushing.get()) return
         val codec = slot.codec ?: return
         if (slot.pendingOutIdx >= 0) return
 
-        val drainBurst = if (!slot.isBase && !slot.firstFrameRendered) 16 else 6
+        val drainBurst = if (!slot.isBase && !slot.firstFrameRendered) 18 else 6
+        val staleWindowUs = (frameDurUs * 22L / 10L).coerceIn(22_000L, 35_000L)
         repeat(drainBurst) {
             val outIdx = codec.dequeueOutputBuffer(bufInfo, 0L)
             if (outIdx < 0) return
@@ -1461,10 +1688,11 @@ class AstvNativeEngine(
             val seekTarget = slot.seekTargetPtsUs
 
             // Fast-skip pre-target frames during seek or hot-swap catch-up without rendering!
+            val halfFrameUs = (frameDurUs / 2L).coerceIn(4_000L, 8_000L)
             val dropThreshold = if (seekTarget >= 0L) {
-                seekTarget - 8_000L
+                seekTarget - halfFrameUs
             } else if (isPlaying) {
-                masterPtsUs - 35_000L
+                masterPtsUs - staleWindowUs
             } else {
                 Long.MIN_VALUE
             }
@@ -1484,12 +1712,25 @@ class AstvNativeEngine(
         releaseThresholdUs: Long,
         masterPtsUs: Long,
         playingNow: Boolean,
+        frameDurUs: Long = 16_667L,
     ) {
+        if (slot.flushing.get()) return
         val outIdx = slot.pendingOutIdx
         if (outIdx < 0) return
         val pts = slot.pendingOutPtsUs
-        val effectiveThreshold = if (!playingNow && !slot.firstFrameRendered) {
-            masterPtsUs + 35_000L
+        val awaitingFirstRelease = (slot.releasedFirstFrameGen != slot.swapGen)
+        val halfFrameUs = (frameDurUs / 2L).coerceIn(4_000L, 8_000L)
+        val effectiveThreshold = if (!playingNow) {
+            if (awaitingFirstRelease) {
+                val anchorPts = if (!slot.isBase && baseSlot.lastRenderedPtsUs >= 0L) {
+                    baseSlot.lastRenderedPtsUs
+                } else {
+                    masterPtsUs
+                }
+                anchorPts + halfFrameUs
+            } else {
+                Long.MIN_VALUE
+            }
         } else {
             releaseThresholdUs
         }
@@ -1497,9 +1738,15 @@ class AstvNativeEngine(
             slot.pendingOutIdx = -1
             slot.pendingOutPtsUs = -1L
             slot.seekTargetPtsUs = -1L
+            slot.releasedFirstFrameGen = slot.swapGen
             slot.lastRenderedPtsUs = pts
-            slot.lastDriftMs = (pts - masterPtsUs) / 1000L
-            if (!slot.isBase && !slot.firstFrameRendered) {
+            val refPts = if (!playingNow && !slot.isBase && baseSlot.lastRenderedPtsUs >= 0L) {
+                baseSlot.lastRenderedPtsUs
+            } else {
+                masterPtsUs
+            }
+            slot.lastDriftMs = (pts - refPts) / 1000L
+            if (!slot.isBase && awaitingFirstRelease) {
                 // Arm the EGL frame gate right before releasing the first genuine post-swap frame!
                 eglPipeline?.armSlotForNewFrame(slot.slotIndex, slot.swapGen)
             }
@@ -1544,13 +1791,21 @@ class AstvNativeEngine(
                 }
                 return@repeat
             }
+            val frame = frames[audioFeedFrameIdx]
+            if (!audioStartPtsAnchored && audioSeekSkipBeforePtsUs > 0L && frame.ptsUs + 22_000L < audioSeekSkipBeforePtsUs) {
+                audioFeedFrameIdx++
+                return@repeat
+            }
             val inIdx = codec.dequeueInputBuffer(0L)
             if (inIdx < 0) return@repeat
-            val frame = frames[audioFeedFrameIdx]
             val inBuf = codec.getInputBuffer(inIdx) ?: return@repeat
             inBuf.clear()
             inBuf.put(frame.data)
             codec.queueInputBuffer(inIdx, 0, frame.data.size, frame.ptsUs, 0)
+            if (!audioStartPtsAnchored) {
+                audioStartPtsUs = frame.ptsUs
+                audioStartPtsAnchored = true
+            }
             audioFeedFrameIdx++
         }
 
@@ -1582,9 +1837,12 @@ class AstvNativeEngine(
     private fun releaseCodecs() {
         val allSlots = listOf(baseSlot) + tileSlots
         for (slot in allSlots) {
-            runCatching { slot.codec?.stop() }
-            runCatching { slot.codec?.release() }
-            slot.codec = null
+            synchronized(slot.codecLock) {
+                runCatching { slot.codec?.stop() }
+                runCatching { slot.codec?.release() }
+                slot.codec = null
+                slot.flushing.set(false)
+            }
             slot.pendingOutIdx = -1
             slot.pendingOutPtsUs = -1L
             slot.firstFrameRendered = false
@@ -1598,6 +1856,7 @@ class AstvNativeEngine(
         runCatching { audioTrack?.flush() }
         runCatching { audioTrack?.release() }
         audioTrack = null
+        audioTrackPaused = true
     }
 
     private fun publishDiagnostics(header: AstvFileHeader) {
@@ -1619,7 +1878,7 @@ class AstvNativeEngine(
         _diagnosticsFlow.value = TiledDiagnosticsState(
             active = true,
             title = header.title,
-            sourceResolutionLabel = "${header.sourceWidth}x${header.sourceHeight} (ASTV ${header.tiles.size}T${if (header.isLaplacianResidual) " LAP" else ""})",
+            sourceResolutionLabel = "${header.sourceWidth}x${header.sourceHeight} (ASTV ${header.tiles.size}T${if (header.isLaplacianResidual) " LAP" else ""}${if (header.isHlg) " HLG" else if (header.isPq) " PQ" else ""})",
             trackingSource = gaze.source,
             eyeSupportState = gaze.eyeSupportState,
             eyeStartResult = gaze.eyeStartResult,
@@ -1628,6 +1887,7 @@ class AstvNativeEngine(
             tilesVisible = tilesVisible,
             tilesFrozen = tilesFrozen,
             featherEnabled = featherEnabled,
+            debugOverlayEnabled = debugOverlayEnabled,
             totalSwitches = totalSwitches,
             maxDriftMs = maxDrift,
             lastSwapTotalMs = latestSwapTotalMs,
@@ -1642,12 +1902,12 @@ class AstvNativeEngine(
 
     fun setTilesVisible(visible: Boolean) {
         tilesVisible = visible
-        val isLap = activeHeader?.isLaplacianResidual == true
+        val useMidRing = activeHeader?.let { shouldUseMidRing(it) } == true
         mainHandler.post {
             for (i in 0 until activeSlotCount) {
                 val show = startupCurtainRevealed && visible && tileSlots[i].firstFrameRendered
                 tileEntities.getOrNull(i)?.enabled = show
-                if (isLap) {
+                if (useMidRing) {
                     tileEntities.getOrNull(i + MID_ENTITY_OFFSET)?.enabled = show
                 }
             }
@@ -1665,6 +1925,13 @@ class AstvNativeEngine(
         featherEnabled = enabled
         val h = activeHeader ?: return
         mainHandler.post { rebindAllTileEntities(h, updateGlFeather = true) }
+        pendingTileToggleRefresh.set(true)
+    }
+
+    fun setDebugOverlayEnabled(enabled: Boolean) {
+        if (debugOverlayEnabled == enabled) return
+        debugOverlayEnabled = enabled
+        eglPipeline?.setDebugOverlayEnabled(enabled)
         pendingTileToggleRefresh.set(true)
     }
 
@@ -1821,6 +2088,60 @@ class AstvNativeEngine(
         private const val PREFETCH_GOPS_AHEAD = 2
         private const val MAX_CACHED_GOPS = 5
         private const val PTS_LOCKSTEP_LEAD_US = 4_000L
+        private const val LOCKSTEP_BARRIER_MAX_WAIT_MS = 3L
+
+        /**
+         * Returns true ONLY when [feedGopIdx] is more than 2 GOPs ahead of [activeGopIdx].
+         * Trailing tracks (`active - feed >= 1`) are never throttled by loop-mode modulo wrap.
+         */
+        internal fun shouldThrottleFeedGop(
+            feedGopIdx: Int,
+            activeGopIdx: Int,
+            gopCount: Int,
+            shouldLoop: Boolean,
+        ): Boolean {
+            if (!shouldLoop) {
+                return feedGopIdx >= gopCount || feedGopIdx > (activeGopIdx + 2)
+            }
+            if (gopCount <= 4) return false
+            val aheadGops = (feedGopIdx - activeGopIdx + gopCount) % gopCount
+            val maxAheadWindow = (gopCount / 2).coerceAtLeast(3)
+            return aheadGops in 3..maxAheadWindow
+        }
+
+        internal data class AudioHeadClockStep(
+            val headOrigin: Long,
+            val lastHead: Long,
+            val playedFrames: Long,
+            val advanced: Boolean,
+        )
+
+        /**
+         * Tracks AudioTrack frames played since the last flush, tolerating HALs that reset
+         * playbackHeadPosition synchronously, asynchronously on resume, or keep accumulating.
+         */
+        internal fun stepAudioPlaybackHead(
+            head: Long,
+            lastHead: Long,
+            headOrigin: Long,
+        ): AudioHeadClockStep {
+            if (head < lastHead) {
+                val played = head.coerceAtLeast(0L)
+                return AudioHeadClockStep(
+                    headOrigin = 0L,
+                    lastHead = head,
+                    playedFrames = played,
+                    advanced = played > 0L,
+                )
+            }
+            val played = (head - headOrigin).coerceAtLeast(0L)
+            return AudioHeadClockStep(
+                headOrigin = headOrigin,
+                lastHead = head,
+                playedFrames = played,
+                advanced = head > lastHead && played > 0L,
+            )
+        }
 
         /** Angular distance in degrees from `(gazeYaw, gazePitch)` to the nearest edge of [spec]'s core box (0 if inside). */
         internal fun distanceToTileCoreDeg(

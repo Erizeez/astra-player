@@ -495,7 +495,7 @@ def pack_from_manifest(manifest_path: str, out_path: str, cover_path: Optional[s
         "activeWindowCols": int(m.get("activeWindowCols", 2)),
         "activeWindowRows": int(m.get("activeWindowRows", 2)),
         "maxActiveSlots": int(m.get("maxActiveSlots", int(m.get("activeWindowCols", 2)) * int(m.get("activeWindowRows", 2)))),
-        "base": {"width": base_w, "height": base_h, "mime": "video/hevc"},
+        "base": {k: v for k, v in [("width", base_w), ("height", base_h), ("mime", "video/hevc"), ("projection", str(m["base"]["projection"]) if "projection" in m.get("base", {}) else None)] if v is not None},
         "audio": audio_meta,
         "tiles": meta_tiles,
     }
@@ -505,6 +505,12 @@ def pack_from_manifest(manifest_path: str, out_path: str, cover_path: Optional[s
         astv_meta["residualGainHi"] = float(m["residualGainHi"])
     if "residualGainMid" in m:
         astv_meta["residualGainMid"] = float(m["residualGainMid"])
+    if "colorTransfer" in m:
+        astv_meta["colorTransfer"] = str(m["colorTransfer"])
+    if "hdrPeakNits" in m:
+        astv_meta["hdrPeakNits"] = float(m["hdrPeakNits"])
+    if "colorRange" in m:
+        astv_meta["colorRange"] = str(m["colorRange"])
 
     write_astv_file(
         out_path=out_path,
@@ -575,7 +581,7 @@ def inspect_astv(astv_path: str) -> None:
     print(f"=== ASTV v{version} Inspection: {astv_path} ===")
     print(f"  File Size       : {file_size / (1024 * 1024):.2f} MB ({file_size:,} bytes)")
     print(f"  Title           : {meta.get('title')}")
-    print(f"  Projection      : {meta.get('projection')} | Stereo: {meta.get('stereoLayout')}")
+    print(f"  Projection      : {meta.get('projection')} | BaseProj: {meta.get('base', {}).get('projection', 'EQUIRECT')} | ColorRange: {meta.get('colorRange', 'limited')} | Stereo: {meta.get('stereoLayout')}")
     print(f"  Source Res      : {meta.get('sourceWidth')}x{meta.get('sourceHeight')} @ {fps_num}/{fps_den} fps ({dur_sec:.2f}s)")
     print(f"  Grid / Active   : {meta.get('gridCols')}x{meta.get('gridRows')} ({len(meta.get('tiles', []))} tiles), active {meta.get('activeWindowCols')}x{meta.get('activeWindowRows')} (slots={max_slots})")
     print(f"  GOPs / Index    : {gop_count} GOPs ({gop_frames}f/GOP), index={idx_sz / 1024:.1f} KB, max GOP span={max_gop_span / (1024 * 1024):.2f} MB")

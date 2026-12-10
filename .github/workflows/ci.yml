@@ -43,23 +43,35 @@ jobs:
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           fi
 
-      - name: Run unit tests & build Debug APK
+      - name: Ensure NDK & CMake for OpenXR native build
         run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1"
+          fi
+
+      - name: Run unit tests & build Dual Debug APKs
+        run: |
+          python3 -m unittest tools/astv/test_astv_pack.py
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+          ./gradlew :astv-core:testDebugUnitTest :astv-xr-player:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :astv-xr-player:assembleDebug --stacktrace
 
       - name: Upload unit test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-report
-          path: app/build/reports/tests/testDebugUnitTest/
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            astv-core/build/reports/tests/testDebugUnitTest/
+            astv-xr-player/build/reports/tests/testDebugUnitTest/
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Upload Debug APK artifact
+      - name: Upload Debug APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: astra-player-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: astra-player-dual-debug-apks
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            astv-xr-player/build/outputs/apk/debug/astv-xr-player-debug.apk
           retention-days: 7

@@ -16,6 +16,15 @@ object AstraApp {
             controller = PlayerController(app.applicationContext)
         }
     }
+
+    fun controllerIfInitialized(): PlayerController? =
+        if (::controller.isInitialized) controller else null
+
+    fun shutdownIfInitialized() {
+        if (::controller.isInitialized) {
+            controller.shutdown()
+        }
+    }
 }
 
 class SpatialApplication : Application() {
@@ -49,6 +58,6 @@ class SpatialApplication : Application() {
 
     override fun onTerminate() {
         super.onTerminate()
-        AstraApp.controller.shutdown()
+        AstraApp.shutdownIfInitialized()
     }
 }

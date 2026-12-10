@@ -1,6 +1,9 @@
 package com.astra.player.ui
 
+import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -123,17 +126,27 @@ fun LibraryScreen(
     LaunchedEffect(
         state.activeDestination,
         state.hasLocalMediaPermission,
+        state.hasAllFilesPermission,
         state.showOnboarding,
         state.isAppLocked,
     ) {
         if (!state.showOnboarding &&
             !state.isAppLocked &&
-            state.activeDestination == SidebarDestination.LOCAL &&
-            !state.hasLocalMediaPermission &&
-            !autoRequestedLocalPerm
+            state.activeDestination == SidebarDestination.LOCAL
         ) {
-            autoRequestedLocalPerm = true
-            StoragePermissions.requestMediaPermission(context, allowSettingsFallback = false)
+            if (!state.hasLocalMediaPermission && !autoRequestedLocalPerm) {
+                autoRequestedLocalPerm = true
+                StoragePermissions.requestMediaPermission(context, allowSettingsFallback = false)
+            } else if (state.hasLocalMediaPermission &&
+                !state.hasAllFilesPermission &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            ) {
+                val permPrefs = context.getSharedPreferences("astra_perm_prefs", Context.MODE_PRIVATE)
+                if (!permPrefs.getBoolean("auto_prompted_all_files_v1", false)) {
+                    permPrefs.edit().putBoolean("auto_prompted_all_files_v1", true).apply()
+                    StoragePermissions.openAllFilesPermissionSettings(context)
+                }
+            }
         }
     }
 
@@ -641,6 +654,41 @@ private fun ColumnScope.DirectoryBrowserView(
         val hasAnySubInDir = state.entries.any { it.isSubtitle }
         val previewStrips by controller.previewStripsFlow.collectAsState()
         val hdCovers by controller.hdCoversFlow.collectAsState()
+
+        if (state.activeDestination == SidebarDestination.LOCAL &&
+            !state.hasAllFilesPermission &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        ) {
+            val context = LocalContext.current
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x1F5BA4FF))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_astra_folder),
+                    contentDescription = "所有文件访问权限",
+                    modifier = Modifier.size(20.dp),
+                    tint = PicoTheme.colorScheme.interaction,
+                )
+                Text(
+                    text = "当前仅开启基础视频权限，Android 会隐藏 Movies 等共享目录中的 .astv 与字幕文件",
+                    style = PicoTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = { StoragePermissions.openAllFilesPermissionSettings(context) },
+                    size = ButtonDefaults.Small,
+                    colors = AstraButtonStyles.primaryButtonColors(),
+                ) {
+                    Text("开启所有文件访问权限")
+                }
+            }
+        }
 
         if (visibleEntries.isEmpty() && (state.browserError != null || isServerOffline)) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
