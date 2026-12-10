@@ -1,15 +1,45 @@
 package com.astra.player.platform
 
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.astra.astv.core.AstvContract
 import com.pico.spatial.ui.platform.stub.SpatialLaunchActivity
 
 class LaunchActivity : SpatialLaunchActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestEyeTrackingPermissionIfDeclared()
+        handleCompanionIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleCompanionIntent(intent)
+    }
+
+    private fun handleCompanionIntent(inIntent: Intent?) {
+        val result = AstvContract.fromResultBundle(inIntent?.extras)
+        if (result != null) {
+            AstraApp.controllerIfInitialized()?.onCompanionAstvPlaybackResult(result)
+        }
+        val debugAstvUri = inIntent?.getStringExtra("debug_open_astv_uri")
+        if (!debugAstvUri.isNullOrBlank()) {
+            val forceBridge = inIntent.getBooleanExtra("debug_force_bridge_http", false)
+            val autoExitSec = inIntent.getIntExtra("debug_auto_exit_sec", 0)
+            val showHud = inIntent.getBooleanExtra("debug_show_hud", false)
+            window.decorView.postDelayed({
+                AstraApp.controllerIfInitialized()?.debugLaunchLocalAstv(
+                    fileUri = debugAstvUri,
+                    forceBridgeHttp = forceBridge,
+                    autoExitSec = autoExitSec,
+                    showHudOnStart = showHud,
+                )
+            }, 600L)
+        }
     }
 
     private fun requestEyeTrackingPermissionIfDeclared() {

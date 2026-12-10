@@ -76,6 +76,7 @@ data class TiledDiagnosticsState(
     val tilesVisible: Boolean = true,
     val tilesFrozen: Boolean = false,
     val featherEnabled: Boolean = true,
+    val debugOverlayEnabled: Boolean = false,
     val totalSwitches: Int = 0,
     val maxDriftMs: Long = 0L,
     val lastSwapTotalMs: Long = 0L,
@@ -176,6 +177,7 @@ class TiledVideoEngine(
     private var tilesVisible: Boolean = true
     private var tilesFrozen: Boolean = false
     private var featherEnabled: Boolean = true
+    private var debugOverlayEnabled: Boolean = false
     private var totalSwitches: Int = 0
     private var baseFirstFrameNotified: Boolean = false
     private var isScrubbingFlag: Boolean = false
@@ -794,6 +796,7 @@ class TiledVideoEngine(
             tilesVisible = tilesVisible,
             tilesFrozen = tilesFrozen,
             featherEnabled = featherEnabled,
+            debugOverlayEnabled = debugOverlayEnabled,
             totalSwitches = totalSwitches,
             maxDriftMs = maxDrift,
             slots = slotDiag,
@@ -831,6 +834,16 @@ class TiledVideoEngine(
             return
         }
         rebindAllActiveSlots(rebuildMesh = false)
+        publishDiagnostics()
+    }
+
+    fun setDebugOverlayEnabled(enabled: Boolean) {
+        if (debugOverlayEnabled == enabled) return
+        debugOverlayEnabled = enabled
+        if (astvEngine.isActive()) {
+            astvEngine.setDebugOverlayEnabled(enabled)
+            return
+        }
         publishDiagnostics()
     }
 

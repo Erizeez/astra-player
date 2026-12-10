@@ -85,6 +85,8 @@ class AstvFileHeader(
     val tileCoding: String = TILE_CODING_RGB,
     val residualGainHi: Float = 0.65f,
     val residualGainMid: Float = 0.24f,
+    val colorTransfer: String = COLOR_TRANSFER_SDR_BT709,
+    val hdrPeakNits: Float = 600f,
 ) {
     val hasCover: Boolean get() = coverOffset > 0L && coverSize > 0
     val hasAudio: Boolean get() = audio.present && codecConfigs.getOrNull(TRACK_AUDIO)?.isNotEmpty() == true
@@ -98,6 +100,12 @@ class AstvFileHeader(
         get() = tileCoding == TILE_CODING_LAPLACIAN_YUV_V3
     val isEac: Boolean
         get() = tiles.any { it.spec.cubeFace >= 0 }
+    val isHlg: Boolean
+        get() = colorTransfer.equals(COLOR_TRANSFER_HLG_BT2020, ignoreCase = true)
+    val isPq: Boolean
+        get() = colorTransfer.equals(COLOR_TRANSFER_PQ_BT2020, ignoreCase = true)
+    val isHdr: Boolean
+        get() = isHlg || isPq
     val tileById: Map<String, AstvTileInfo> = tiles.associateBy { it.spec.id }
 
     fun chunkOffset(gopIdx: Int, trackId: Int): Long = indexOffsets[gopIdx * trackCount + trackId]
@@ -141,6 +149,9 @@ class AstvFileHeader(
         const val TILE_CODING_LAPLACIAN_YUV_V1 = "laplacian_yuv_v1"
         const val TILE_CODING_LAPLACIAN_YUV_V2 = "laplacian_yuv_v2"
         const val TILE_CODING_LAPLACIAN_YUV_V3 = "laplacian_yuv_v3"
+        const val COLOR_TRANSFER_SDR_BT709 = "sdr_bt709"
+        const val COLOR_TRANSFER_HLG_BT2020 = "hlg_bt2020"
+        const val COLOR_TRANSFER_PQ_BT2020 = "pq_bt2020"
         const val TRACK_AUDIO = 0
         const val TRACK_BASE_VIDEO = 1
         const val HEADER_BYTES = 96
@@ -345,6 +356,8 @@ class AstvFileHeader(
                 tileCoding = root.optString("tileCoding", TILE_CODING_RGB),
                 residualGainHi = root.optDouble("residualGainHi", 0.65).toFloat(),
                 residualGainMid = root.optDouble("residualGainMid", 0.24).toFloat(),
+                colorTransfer = root.optString("colorTransfer", COLOR_TRANSFER_SDR_BT709),
+                hdrPeakNits = root.optDouble("hdrPeakNits", 600.0).toFloat(),
             )
         }
     }

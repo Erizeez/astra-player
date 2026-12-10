@@ -34,7 +34,12 @@ import com.astra.player.preview.PreviewCacheStore
 import com.astra.player.preview.PreviewQueueSummary
 import com.astra.player.preview.VideoPreviewManager
 import com.astra.player.subtitle.SubtitleManager
+import com.astra.astv.core.AstvContract
+import com.astra.astv.core.AstvPlaybackResult
 import com.astra.player.astv.AstvFileHeader
+import com.astra.player.vfs.LocalVfsHttpProxy
+import com.astra.player.vfs.SharedStreamHolder
+import com.astra.player.xrbridge.AstvXrHandoffController
 import com.astra.player.tiled.TiledDiagnosticsState
 import com.astra.player.tiled.TiledManifest
 import com.astra.player.tiled.TiledVideoEngine
@@ -350,6 +355,11 @@ class PlayerController(context: Context) {
     private var holdRewindCurrentMs: Long = 0L
     private var openSessionId: Long = 0L
     private var lastSavedPosMs: Long = -1L
+    private var astvBridgeStreamHolder: SharedStreamHolder? = null
+    private var astvBridgeHttpProxy: LocalVfsHttpProxy? = null
+    @Volatile private var lastCompanionFile: VirtualFile? = null
+    private val companionResultLock = Any()
+    private var lastCompanionResultKey: String? = null
 
     val engine: AstraPlayerEngine = AstraPlayerEngine(
         context = appContext,
@@ -1327,6 +1337,49 @@ class PlayerController(context: Context) {
             ?: file.parentUri?.trimEnd('/')?.substringAfterLast('/')
         recordFrequentDirectoryPlay(file, parentFolderName)
         val memoryDecisionSync = resolvePersistedMemorySync(file)
+        if (file.isAstv && AstvXrHandoffController.isCompanionInstalled(appContext)) {
+            engine.stop()
+            engine.detachActiveVideoEntity()
+            tiledEngine.stop()
+            tiledEngine.detachStageEntities()
+            lastCompanionFile = file
+            val mediaKey = AstraDatabase.buildMediaKey(file.uri, file.sizeBytes)
+            val debugTiles = tiledDiagnosticsFlow.value.debugOverlayEnabled
+            val vol = _uiState.value.volume
+            val spd = _uiState.value.playbackSpeed
+            val loop = true
+            val proxy = ensureAstvBridgeProxy()
+            openVideoJob = scope.launch {
+                val resumeMs = withContext(Dispatchers.IO) {
+                    database.getHistoryItem(mediaKey)?.let { item ->
+                        if (item.durationMs > 0L && item.positionMs in 5_000L..(item.durationMs - 10_000L)) {
+                            item.positionMs
+                        } else {
+                            0L
+                        }
+                    } ?: 0L
+                }
+                if (sessionId != openSessionId) return@launch
+                val launched = AstvXrHandoffController.launchCompanionPlayer(
+                    context = appContext,
+                    fileUri = file.uri,
+                    protocol = file.protocol,
+                    mediaKey = mediaKey,
+                    title = file.name,
+                    startPositionMs = resumeMs,
+                    loopEnabled = loop,
+                    volume = vol,
+                    playbackSpeed = spd,
+                    debugTileGrid = debugTiles,
+                    httpProxy = proxy,
+                )
+                if (!launched) {
+                    previewManager.setPausedForOpening(false)
+                }
+            }
+            return
+        }
+
         val fastDecision = if (file.isTiledMedia) {
             VrFormatDecision(
                 spec = VrFormatSpec.VR180_SBS,
@@ -2063,6 +2116,10 @@ class PlayerController(context: Context) {
         tiledEngine.setFeatherEnabled(!tiledDiagnosticsFlow.value.featherEnabled)
     }
 
+    fun toggleTiledDebugOverlay() {
+        tiledEngine.setDebugOverlayEnabled(!tiledDiagnosticsFlow.value.debugOverlayEnabled)
+    }
+
     fun exitImmersiveStage(stageNavigator: SpatialNavigator?, closePlayer: Boolean) {
         if (isExitingStage || isSwitchingStageStyle) return
         scope.launch {
@@ -2562,6 +2619,8 @@ class PlayerController(context: Context) {
         discoverJob?.cancel()
         previewManager.shutdown()
         tiledEngine.release()
+        runCatching { astvBridgeHttpProxy?.close() }
+        runCatching { astvBridgeStreamHolder?.releaseAllAsync() }
         engine.release()
         smbProvider.close()
     }
@@ -2629,6 +2688,77 @@ class PlayerController(context: Context) {
         scope.launch(Dispatchers.IO) {
             runCatching { database.upsertHistory(item) }
         }
+    }
+
+    fun ensureAstvBridgeProxy(): LocalVfsHttpProxy {
+        astvBridgeHttpProxy?.let { return it }
+        val holder = astvBridgeStreamHolder ?: SharedStreamHolder().also { astvBridgeStreamHolder = it }
+        return LocalVfsHttpProxy(vfsRegistry, holder).also { astvBridgeHttpProxy = it }
+    }
+
+    fun onCompanionAstvPlaybackResult(result: AstvPlaybackResult) {
+        previewManager.setPausedForOpening(false)
+        val dedupSig = "${result.mediaKey}:${result.lastPositionMs}:${result.exitReason}"
+        synchronized(companionResultLock) {
+            if (lastCompanionResultKey == dedupSig) return
+            lastCompanionResultKey = dedupSig
+        }
+        val file = lastCompanionFile
+        val uri = file?.uri ?: result.originalMediaUri
+        val title = file?.name ?: uri.substringAfterLast('/').ifEmpty { "ASTV" }
+        val proto = file?.protocol ?: VfsRegistry.detectProtocol(uri)
+        val item = PlaybackHistoryItem(
+            mediaKey = result.mediaKey,
+            uri = uri,
+            title = title,
+            protocol = proto,
+            sizeBytes = file?.sizeBytes ?: -1L,
+            positionMs = result.lastPositionMs,
+            durationMs = result.durationMs,
+            lastPlayedMs = System.currentTimeMillis(),
+            serverId = file?.serverId,
+            parentUri = file?.parentUri,
+            streamUrl = file?.streamUrl,
+        )
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { database.upsertHistory(item) }
+            }
+            refreshSavedMetadata()
+        }
+    }
+
+    fun debugLaunchLocalAstv(fileUri: String, forceBridgeHttp: Boolean, autoExitSec: Int, showHudOnStart: Boolean = false) {
+        val cleanPath = fileUri.removePrefix("file://")
+        val f = java.io.File(cleanPath)
+        val sizeBytes = if (f.exists()) f.length() else -1L
+        val vf = VirtualFile(
+            uri = if (fileUri.startsWith("file://")) fileUri else android.net.Uri.fromFile(f).toString(),
+            name = f.name.ifEmpty { "debug.astv" },
+            parentUri = f.parentFile?.let { android.net.Uri.fromFile(it).toString() },
+            protocol = SourceProtocol.LOCAL,
+            isDirectory = false,
+            sizeBytes = sizeBytes,
+        )
+        lastCompanionFile = vf
+        val mediaKey = AstraDatabase.buildMediaKey(vf.uri, vf.sizeBytes)
+        previewManager.setPausedForOpening(true)
+        AstvXrHandoffController.launchCompanionPlayer(
+            context = appContext,
+            fileUri = vf.uri,
+            protocol = SourceProtocol.LOCAL,
+            mediaKey = mediaKey,
+            title = vf.name,
+            startPositionMs = 0L,
+            loopEnabled = true,
+            volume = _uiState.value.volume,
+            playbackSpeed = _uiState.value.playbackSpeed,
+            debugTileGrid = false,
+            httpProxy = ensureAstvBridgeProxy(),
+            forceBridgeHttp = forceBridgeHttp,
+            autoExitSec = autoExitSec,
+            showHudOnStart = showHudOnStart,
+        )
     }
 
     companion object {

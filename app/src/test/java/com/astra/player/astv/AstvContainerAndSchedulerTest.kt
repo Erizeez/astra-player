@@ -11,6 +11,8 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
+import kotlin.math.PI
+import kotlin.math.cos
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -667,5 +669,440 @@ class AstvContainerAndSchedulerTest {
             "Expected HMD turn prewarm to bring Right-face tile f1_* into active 6 slots, got ${hmdTurn.slotTileIds}",
             hmdTurn.slotTileIds.any { it?.startsWith("f1_") == true },
         )
+    }
+
+    @Test
+    fun audioHeadClockStep_handlesSyncResetAsyncResetAndAccumulatingHal() {
+        // 1. Synchronous HAL reset on flush (flushedHead = 0 -> 960)
+        val syncStep = AstvNativeEngine.stepAudioPlaybackHead(
+            head = 960L,
+            lastHead = 0L,
+            headOrigin = 0L,
+        )
+        assertEquals(0L, syncStep.headOrigin)
+        assertEquals(960L, syncStep.lastHead)
+        assertEquals(960L, syncStep.playedFrames)
+        assertTrue(syncStep.advanced)
+
+        // 2. Asynchronous HAL reset on resume (flushedHead = 240_000 -> drops to 0 -> advances to 960)
+        val asyncZero = AstvNativeEngine.stepAudioPlaybackHead(
+            head = 0L,
+            lastHead = 240_000L,
+            headOrigin = 240_000L,
+        )
+        assertEquals(0L, asyncZero.headOrigin)
+        assertEquals(0L, asyncZero.lastHead)
+        assertEquals(0L, asyncZero.playedFrames)
+        assertFalse(asyncZero.advanced)
+
+        val asyncNext = AstvNativeEngine.stepAudioPlaybackHead(
+            head = 960L,
+            lastHead = asyncZero.lastHead,
+            headOrigin = asyncZero.headOrigin,
+        )
+        assertEquals(0L, asyncNext.headOrigin)
+        assertEquals(960L, asyncNext.lastHead)
+        assertEquals(960L, asyncNext.playedFrames)
+        assertTrue(asyncNext.advanced)
+
+        // 3. HAL keeps accumulating across pause/flush (flushedHead = 240_000 -> 240_960)
+        val accumStep = AstvNativeEngine.stepAudioPlaybackHead(
+            head = 240_960L,
+            lastHead = 240_000L,
+            headOrigin = 240_000L,
+        )
+        assertEquals(240_000L, accumStep.headOrigin)
+        assertEquals(240_960L, accumStep.lastHead)
+        assertEquals(960L, accumStep.playedFrames)
+        assertTrue(accumStep.advanced)
+    }
+
+    @Test
+    fun conservativeRadialCull_neverCullsFrontOrAdjacentAndCullsOppositeFace() {
+        val degToRad = (PI / 180.0).toFloat()
+        val eyeOuterCos = cos(34.0 * PI / 180.0).toFloat()
+        val midOuterCos = cos(56.0 * PI / 180.0).toFloat()
+        // Front face center tile f0_r1_c1 [-16.875..16.875] looking straight ahead (0,0,-1) -> MUST NOT cull
+        assertFalse(
+            AstvEglFeatherPipeline.isTileOutsideRadialCone(
+                cubeFace = 0,
+                lonMinRad = -16.875f * degToRad,
+                lonSpanRad = 33.75f * degToRad,
+                latMinRad = -16.875f * degToRad,
+                latSpanRad = 33.75f * degToRad,
+                refDirX = 0f,
+                refDirY = 0f,
+                refDirZ = -1f,
+                outerCos = eyeOuterCos,
+            ),
+        )
+        // Front face left edge tile f0_r1_c0 [-46.875..-13.125] -> intersects 34 deg cone (min=13.125 deg), MUST NOT cull
+        assertFalse(
+            AstvEglFeatherPipeline.isTileOutsideRadialCone(
+                cubeFace = 0,
+                lonMinRad = -46.875f * degToRad,
+                lonSpanRad = 33.75f * degToRad,
+                latMinRad = -16.875f * degToRad,
+                latSpanRad = 33.75f * degToRad,
+                refDirX = 0f,
+                refDirY = 0f,
+                refDirZ = -1f,
+                outerCos = eyeOuterCos,
+            ),
+        )
+        // Right face edge tile f1_r1_c0 [-46.875..-13.125] (nearest=43.125 deg) overlaps 56 deg Mid-Ring -> MUST NOT cull
+        assertFalse(
+            AstvEglFeatherPipeline.isTileOutsideRadialCone(
+                cubeFace = 1,
+                lonMinRad = -46.875f * degToRad,
+                lonSpanRad = 33.75f * degToRad,
+                latMinRad = -16.875f * degToRad,
+                latSpanRad = 33.75f * degToRad,
+                refDirX = 0f,
+                refDirY = 0f,
+                refDirZ = -1f,
+                outerCos = midOuterCos,
+            ),
+        )
+        // Right face edge tile f1_r1_c0 [-46.875..-13.125] (nearest=43.125 deg) lies strictly outside 34 deg Fovea cone (+3.5 deg margin) -> MUST cull Pass 0
+        assertTrue(
+            AstvEglFeatherPipeline.isTileOutsideRadialCone(
+                cubeFace = 1,
+                lonMinRad = -46.875f * degToRad,
+                lonSpanRad = 33.75f * degToRad,
+                latMinRad = -16.875f * degToRad,
+                latSpanRad = 33.75f * degToRad,
+                refDirX = 0f,
+                refDirY = 0f,
+                refDirZ = -1f,
+                outerCos = eyeOuterCos,
+            ),
+        )
+        // Back face center tile f2_r1_c1 looking straight ahead (0,0,-1) -> completely behind viewer, MUST cull
+        assertTrue(
+            AstvEglFeatherPipeline.isTileOutsideRadialCone(
+                cubeFace = 2,
+                lonMinRad = -16.875f * degToRad,
+                lonSpanRad = 33.75f * degToRad,
+                latMinRad = -16.875f * degToRad,
+                latSpanRad = 33.75f * degToRad,
+                refDirX = 0f,
+                refDirY = 0f,
+                refDirZ = -1f,
+                outerCos = eyeOuterCos,
+            ),
+        )
+        // ERP back tile lon=[146.25..180] looking straight ahead (0,0,-1) -> MUST cull
+        assertTrue(
+            AstvEglFeatherPipeline.isTileOutsideRadialCone(
+                cubeFace = -1,
+                lonMinRad = 146.25f * degToRad,
+                lonSpanRad = 33.75f * degToRad,
+                latMinRad = -15f * degToRad,
+                latSpanRad = 30f * degToRad,
+                refDirX = 0f,
+                refDirY = 0f,
+                refDirZ = -1f,
+                outerCos = eyeOuterCos,
+            ),
+        )
+    }
+
+    @Test
+    fun radialConeScissorBounds_coversCenterCropsCornerEdgeAndSkipsOutside() {
+        val degToRad = (PI / 180.0).toFloat()
+        val eyeOuterCos = cos(34.0 * PI / 180.0).toFloat()
+
+        // 1. Center tile f0_r1_c1 [-16.875..16.875]^2 covers center of cone -> near full [0,1]^2
+        val center = AstvEglFeatherPipeline.computeRadialConeUvBounds(
+            cubeFace = 0,
+            lonMinRad = -16.875f * degToRad,
+            lonSpanRad = 33.75f * degToRad,
+            latMinRad = -16.875f * degToRad,
+            latSpanRad = 33.75f * degToRad,
+            refDirX = 0f,
+            refDirY = 0f,
+            refDirZ = -1f,
+            outerCos = eyeOuterCos,
+        )
+        assertNotNull(center)
+        assertEquals(0f, center!![0], 1e-4f)
+        assertEquals(1f, center[1], 1e-4f)
+        assertEquals(0f, center[2], 1e-4f)
+        assertEquals(1f, center[3], 1e-4f)
+
+        // 2. Corner tile f0_r0_c0 [-46.875..-13.125]^2 while looking straight ahead -> strict top-right sub-rect (< 0.75 area)
+        val corner = AstvEglFeatherPipeline.computeRadialConeUvBounds(
+            cubeFace = 0,
+            lonMinRad = -46.875f * degToRad,
+            lonSpanRad = 33.75f * degToRad,
+            latMinRad = -46.875f * degToRad,
+            latSpanRad = 33.75f * degToRad,
+            refDirX = 0f,
+            refDirY = 0f,
+            refDirZ = -1f,
+            outerCos = eyeOuterCos,
+        )
+        assertNotNull(corner)
+        val area = (corner!![1] - corner[0]) * (corner[3] - corner[2])
+        assertTrue("Expected corner scissor area < 0.75, was $area", area < 0.75f)
+        assertEquals(1f, corner[1], 1e-4f)
+        assertEquals(1f, corner[3], 1e-4f)
+
+        // 3. Opposite face tile f2_r1_c1 -> completely outside cone -> null
+        val outside = AstvEglFeatherPipeline.computeRadialConeUvBounds(
+            cubeFace = 2,
+            lonMinRad = -16.875f * degToRad,
+            lonSpanRad = 33.75f * degToRad,
+            latMinRad = -16.875f * degToRad,
+            latSpanRad = 33.75f * degToRad,
+            refDirX = 0f,
+            refDirY = 0f,
+            refDirZ = -1f,
+            outerCos = eyeOuterCos,
+        )
+        assertTrue(outside == null)
+    }
+
+    @Test
+    fun midRingRedundancy_cullsMiddleColumnCoveredByNeighborsAndKeepsOuterColumns() {
+        val degToRad = (PI / 180.0).toFloat()
+        val latMin = -16.875f * degToRad
+        val latSpan = 33.75f * degToRad
+        val midLonSpan = 67.5f * degToRad
+        val c0 = floatArrayOf(0f, -67.5f * degToRad, midLonSpan, latMin, latSpan)
+        val c1 = floatArrayOf(0f, -33.75f * degToRad, midLonSpan, latMin, latSpan)
+        val c2 = floatArrayOf(0f, 0.0f * degToRad, midLonSpan, latMin, latSpan)
+
+        // c1 covered by c0 + c2 on same face & row -> redundant
+        assertTrue(
+            AstvEglFeatherPipeline.isMidRingCoveredBySameFaceNeighbors(
+                cubeFace = 0,
+                midLonMinRad = c1[1],
+                midLonSpanRad = c1[2],
+                midLatMinRad = latMin,
+                midLatSpanRad = latSpan,
+                otherBounds = listOf(c0, c2),
+            ),
+        )
+        // Outer c0 / c2 not covered -> keep
+        assertFalse(
+            AstvEglFeatherPipeline.isMidRingCoveredBySameFaceNeighbors(
+                cubeFace = 0,
+                midLonMinRad = c0[1],
+                midLonSpanRad = c0[2],
+                midLatMinRad = latMin,
+                midLatSpanRad = latSpan,
+                otherBounds = listOf(c1, c2),
+            ),
+        )
+        assertFalse(
+            AstvEglFeatherPipeline.isMidRingCoveredBySameFaceNeighbors(
+                cubeFace = 0,
+                midLonMinRad = c2[1],
+                midLonSpanRad = c2[2],
+                midLatMinRad = latMin,
+                midLatSpanRad = latSpan,
+                otherBounds = listOf(c0, c1),
+            ),
+        )
+        // Missing c2 -> c1 right half not covered -> keep
+        assertFalse(
+            AstvEglFeatherPipeline.isMidRingCoveredBySameFaceNeighbors(
+                cubeFace = 0,
+                midLonMinRad = c1[1],
+                midLonSpanRad = c1[2],
+                midLatMinRad = latMin,
+                midLatSpanRad = latSpan,
+                otherBounds = listOf(c0),
+            ),
+        )
+        // Different face neighbors -> keep
+        val c2OtherFace = floatArrayOf(1f, 0.0f * degToRad, midLonSpan, latMin, latSpan)
+        assertFalse(
+            AstvEglFeatherPipeline.isMidRingCoveredBySameFaceNeighbors(
+                cubeFace = 0,
+                midLonMinRad = c1[1],
+                midLonSpanRad = c1[2],
+                midLatMinRad = latMin,
+                midLatSpanRad = latSpan,
+                otherBounds = listOf(c0, c2OtherFace),
+            ),
+        )
+    }
+
+    @Test
+    fun pumpThrottle_neverStarvesLaggingTracksOnLoopModuloWrap() {
+        val gopCount = 150
+        // 3 GOPs ahead -> MUST throttle
+        assertTrue(AstvNativeEngine.shouldThrottleFeedGop(feedGopIdx = 13, activeGopIdx = 10, gopCount = gopCount, shouldLoop = true))
+        // 2 GOPs ahead -> MUST NOT throttle
+        assertFalse(AstvNativeEngine.shouldThrottleFeedGop(feedGopIdx = 12, activeGopIdx = 10, gopCount = gopCount, shouldLoop = true))
+        // Lagging 2 GOPs behind (previous bug: aheadGops = 148 triggered throttle!) -> MUST NOT throttle
+        assertFalse(AstvNativeEngine.shouldThrottleFeedGop(feedGopIdx = 0, activeGopIdx = 2, gopCount = gopCount, shouldLoop = true))
+        assertFalse(AstvNativeEngine.shouldThrottleFeedGop(feedGopIdx = 149, activeGopIdx = 1, gopCount = gopCount, shouldLoop = true))
+        // Non-loop lagging -> MUST NOT throttle; 3 ahead -> throttle
+        assertFalse(AstvNativeEngine.shouldThrottleFeedGop(feedGopIdx = 5, activeGopIdx = 10, gopCount = gopCount, shouldLoop = false))
+        assertTrue(AstvNativeEngine.shouldThrottleFeedGop(feedGopIdx = 13, activeGopIdx = 10, gopCount = gopCount, shouldLoop = false))
+    }
+
+    @Test
+    fun vsyncGuard_defersOnlyNearVsyncEdgeAndNeverBlocksMidPeriod() {
+        val period = 11_111_111L
+        val lastVsync = 1_000_000_000L
+
+        // Mid-period (phase = 5.0 ms): safe commit zone -> 0 wait
+        assertEquals(
+            0L,
+            AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+                nowNs = lastVsync + 5_000_000L,
+                lastVsyncNs = lastVsync,
+                periodNs = period,
+            ),
+        )
+        // Right before VSYNC edge (phase = 10.6 ms -> 0.51 ms before VSYNC): wait remainder + 0.6 ms post-guard (~1.11 ms)
+        val beforeWait = AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+            nowNs = lastVsync + 10_600_000L,
+            lastVsyncNs = lastVsync,
+            periodNs = period,
+        )
+        assertTrue(beforeWait in 1_050_000L..1_200_000L)
+
+        // Right after VSYNC edge (phase = 0.2 ms): wait until 0.6 ms post-guard (0.4 ms)
+        assertEquals(
+            400_000L,
+            AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+                nowNs = lastVsync + 200_000L,
+                lastVsyncNs = lastVsync,
+                periodNs = period,
+            ),
+        )
+
+        // Stale or uninitialized VSYNC timestamps -> 0 wait (never stall on stale callback)
+        assertEquals(
+            0L,
+            AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+                nowNs = lastVsync + period * 5L,
+                lastVsyncNs = lastVsync,
+                periodNs = period,
+            ),
+        )
+        assertEquals(
+            0L,
+            AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+                nowNs = lastVsync + 500_000L,
+                lastVsyncNs = 0L,
+                periodNs = period,
+            ),
+        )
+
+        // Hard clamp <= 2 ms even with large guard margins
+        val clampedWait = AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+            nowNs = lastVsync + 10_000_000L,
+            lastVsyncNs = lastVsync,
+            periodNs = period,
+            guardBeforeNs = 2_000_000L,
+            guardAfterNs = 1_500_000L,
+        )
+        assertEquals(2_000_000L, clampedWait)
+
+        // 90 Hz tightened guard bounds (650 us before, 350 us after)
+        assertEquals(
+            0L,
+            AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+                nowNs = lastVsync + 5_000_000L,
+                lastVsyncNs = lastVsync,
+                periodNs = period,
+                guardBeforeNs = 650_000L,
+                guardAfterNs = 350_000L,
+            ),
+        )
+        val tightWait = AstvEglFeatherPipeline.computeVsyncGuardWaitNs(
+            nowNs = lastVsync + 10_700_000L,
+            lastVsyncNs = lastVsync,
+            periodNs = period,
+            guardBeforeNs = 650_000L,
+            guardAfterNs = 350_000L,
+        )
+        assertTrue(tightWait in 1L..1_000_000L)
+    }
+
+    @Test
+    fun hdrTransferFlags_defaultSdrAndRecognizeHlgPq() {
+        val dummyAudio = AstvAudioConfig(present = false, mime = "audio/mp4a-latm", sampleRate = 48000, channels = 2)
+        fun mkHeader(ct: String) = AstvFileHeader(
+            version = 1,
+            flags = 0,
+            title = "t",
+            projection = VideoProjection.EQUIRECT_360,
+            stereoLayout = StereoLayout.SBS_LR,
+            sourceWidth = 32768,
+            sourceHeight = 8192,
+            fps = 90f,
+            fpsNum = 90,
+            fpsDen = 1,
+            durationUs = 1_000_000L,
+            gopFrames = 12,
+            gopCount = 1,
+            trackCount = 56,
+            gridCols = 3,
+            gridRows = 3,
+            activeWindowCols = 3,
+            activeWindowRows = 2,
+            maxActiveSlots = 6,
+            baseWidth = 5760,
+            baseHeight = 1440,
+            audio = dummyAudio,
+            tiles = emptyList(),
+            codecConfigs = emptyList(),
+            gopBasePtsUs = longArrayOf(0L),
+            indexOffsets = longArrayOf(),
+            indexSizes = intArrayOf(),
+            indexFrameCounts = intArrayOf(),
+            coverOffset = 0L,
+            coverSize = 0,
+            tileCoding = AstvFileHeader.TILE_CODING_LAPLACIAN_YUV_V3,
+            colorTransfer = ct,
+        )
+        val sdr = mkHeader(AstvFileHeader.COLOR_TRANSFER_SDR_BT709)
+        assertFalse(sdr.isHdr)
+        assertFalse(sdr.isHlg)
+        assertFalse(sdr.isPq)
+
+        val hlg = mkHeader(AstvFileHeader.COLOR_TRANSFER_HLG_BT2020)
+        assertTrue(hlg.isHdr)
+        assertTrue(hlg.isHlg)
+        assertFalse(hlg.isPq)
+
+        val pq = mkHeader(AstvFileHeader.COLOR_TRANSFER_PQ_BT2020)
+        assertTrue(pq.isHdr)
+        assertFalse(pq.isHlg)
+        assertTrue(pq.isPq)
+    }
+
+    @Test
+    fun effectiveShaderHdrMode_mapsDirectAndFallbackModesCleanly() {
+        assertEquals(0, AstvEglFeatherPipeline.resolveEffectiveShaderHdrMode(AstvEglFeatherPipeline.HDR_MODE_SDR, false))
+        assertEquals(0, AstvEglFeatherPipeline.resolveEffectiveShaderHdrMode(AstvEglFeatherPipeline.HDR_MODE_SDR, true))
+        assertEquals(1, AstvEglFeatherPipeline.resolveEffectiveShaderHdrMode(AstvEglFeatherPipeline.HDR_MODE_HLG, true))
+        assertEquals(2, AstvEglFeatherPipeline.resolveEffectiveShaderHdrMode(AstvEglFeatherPipeline.HDR_MODE_PQ, true))
+        assertEquals(3, AstvEglFeatherPipeline.resolveEffectiveShaderHdrMode(AstvEglFeatherPipeline.HDR_MODE_HLG, false))
+        assertEquals(4, AstvEglFeatherPipeline.resolveEffectiveShaderHdrMode(AstvEglFeatherPipeline.HDR_MODE_PQ, false))
+    }
+
+    @Test
+    fun hdrLutBake_mapsBlackDiffuseWhiteAndHighlightCleanly() {
+        val outBlack = FloatArray(3)
+        val outMid = FloatArray(3)
+        val outWhite = FloatArray(3)
+        val outPq = FloatArray(3)
+        AstvEglFeatherPipeline.evalHdrLutRgb(0f, 0f, 0f, wantPq = false, outRgb = outBlack)
+        AstvEglFeatherPipeline.evalHdrLutRgb(0.55f, 0.55f, 0.55f, wantPq = false, outRgb = outMid)
+        AstvEglFeatherPipeline.evalHdrLutRgb(1f, 1f, 1f, wantPq = false, outRgb = outWhite)
+        AstvEglFeatherPipeline.evalHdrLutRgb(0.75f, 0.75f, 0.75f, wantPq = true, outRgb = outPq)
+        assertTrue(outBlack.all { !it.isNaN() && it == 0f })
+        assertTrue(outMid.all { !it.isNaN() && it in 0.45f..0.85f })
+        assertTrue(outWhite.all { !it.isNaN() && it > 0.97f })
+        assertTrue(outPq.all { !it.isNaN() && it > 0.70f })
     }
 }

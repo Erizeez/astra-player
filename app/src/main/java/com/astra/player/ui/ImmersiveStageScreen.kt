@@ -368,6 +368,14 @@ fun ImmersiveStageScreen() {
                                     size = ButtonDefaults.Small,
                                     colors = AstraButtonStyles.ghostButtonColors(),
                                 ) { Text(if (tiledDiag.featherEnabled) "羽化:开" else "羽化:关") }
+                                Button(
+                                    onClick = {
+                                        controller.toggleTiledDebugOverlay()
+                                        wakeAndResetTimer()
+                                    },
+                                    size = ButtonDefaults.Small,
+                                    colors = AstraButtonStyles.ghostButtonColors(),
+                                ) { Text(if (tiledDiag.debugOverlayEnabled) "调试线:开" else "调试线:关") }
                             }
                         }
                         if (state.showStageFeatureTip) {

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="astv_internal_files" path="." />
+    <cache-path name="astv_internal_cache" path="." />
+    <external-path name="astv_external_storage" path="." />
+    <external-files-path name="astv_external_files" path="." />
+    <external-cache-path name="astv_external_cache" path="." />
+</paths>
