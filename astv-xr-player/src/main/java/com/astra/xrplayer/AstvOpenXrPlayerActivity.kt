@@ -139,6 +139,16 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
         lastHudInteractionMs = SystemClock.elapsedRealtime()
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(
+            TextView(this).apply {
+                setBackgroundColor(Color.BLACK)
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                gravity = Gravity.CENTER
+                text = "Astra XR Player\n${parsed.title}\nLoading OpenXR..."
+            }
+        )
+        setContentView(root)
         composeHudHost = ComposeXrHudHost(this, root) { action, frac ->
             val d = decoderEngine ?: return@ComposeXrHudHost
             Log.i(TAG, "Compose HUD action=$action frac=${"%.2f".format(frac)}")
@@ -157,16 +167,6 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
         }.apply {
             setHudVisible(hudVisibleState)
         }
-        root.addView(
-            TextView(this).apply {
-                setBackgroundColor(Color.BLACK)
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                gravity = Gravity.CENTER
-                text = "Astra XR Player\n${parsed.title}\nLoading OpenXR..."
-            }
-        )
-        setContentView(root)
 
         Log.i(
             TAG,

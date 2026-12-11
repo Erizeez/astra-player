@@ -167,6 +167,9 @@ class ComposeXrHudHost(
             val py = v.coerceIn(0f, 1f) * HEIGHT.toFloat()
             return px to py
         }
+
+        internal fun canRenderComposeView(destroyed: Boolean, attachedToWindow: Boolean): Boolean =
+            !destroyed && attachedToWindow
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -210,6 +213,7 @@ class ComposeXrHudHost(
     private var animateUntilMs = 0L
     private var lastCaptureMs = 0L
     private var captureScheduled = false
+    private var pendingCaptureOnAttach = true
     private var statePostPending = false
     @Volatile
     private var pendingStateSnapshot: HudStateSnapshot? = null
@@ -232,16 +236,41 @@ class ComposeXrHudHost(
         scheduleCapture(immediate = true)
     }
 
+    private val attachListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {
+            if (destroyed || !pendingCaptureOnAttach) return
+            pendingCaptureOnAttach = false
+            v.post {
+                if (canRenderComposeView(destroyed, composeView.isAttachedToWindow)) {
+                    measureAndLayoutIfNeeded()
+                    captureFrameNow()
+                }
+            }
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {
+            mainHandler.removeCallbacks(captureRunnable)
+            captureScheduled = false
+            if (!destroyed) {
+                pendingCaptureOnAttach = true
+            }
+        }
+    }
+
     init {
+        composeView.addOnAttachStateChangeListener(attachListener)
         rootContainer.addView(
             composeView,
             0,
             FrameLayout.LayoutParams(WIDTH, HEIGHT),
         )
-        mainHandler.post {
-            if (!destroyed) {
-                measureAndLayoutIfNeeded()
-                captureFrameNow()
+        if (composeView.isAttachedToWindow) {
+            composeView.post {
+                if (canRenderComposeView(destroyed, composeView.isAttachedToWindow)) {
+                    pendingCaptureOnAttach = false
+                    measureAndLayoutIfNeeded()
+                    captureFrameNow()
+                }
             }
         }
     }
@@ -336,6 +365,7 @@ class ComposeXrHudHost(
         destroyed = true
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.post {
+            runCatching { composeView.removeOnAttachStateChangeListener(attachListener) }
             runCatching { (composeView.parent as? ViewGroup)?.removeView(composeView) }
             runCatching { captureBitmap.recycle() }
         }
@@ -351,6 +381,11 @@ class ComposeXrHudHost(
         pointerUp: Boolean,
         pointerCancel: Boolean,
     ) {
+        if (!canRenderComposeView(destroyed, composeView.isAttachedToWindow)) {
+            isTouchDown = false
+            isHovering = false
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val (px, py) = clampUvToPixels(u, v)
         hudVisibleLocal = hudVisible
@@ -518,6 +553,10 @@ class ComposeXrHudHost(
 
     private fun scheduleCapture(immediate: Boolean) {
         if (destroyed || captureScheduled) return
+        if (!composeView.isAttachedToWindow) {
+            pendingCaptureOnAttach = true
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val delay = if (immediate) {
             4L
@@ -529,19 +568,26 @@ class ComposeXrHudHost(
         mainHandler.postDelayed(captureRunnable, delay)
     }
 
-    private fun measureAndLayoutIfNeeded() {
+    private fun measureAndLayoutIfNeeded(): Boolean {
+        if (!canRenderComposeView(destroyed, composeView.isAttachedToWindow)) {
+            return false
+        }
         if (composeView.width != WIDTH || composeView.height != HEIGHT) {
             val wSpec = View.MeasureSpec.makeMeasureSpec(WIDTH, View.MeasureSpec.EXACTLY)
             val hSpec = View.MeasureSpec.makeMeasureSpec(HEIGHT, View.MeasureSpec.EXACTLY)
             composeView.measure(wSpec, hSpec)
             composeView.layout(0, 0, WIDTH, HEIGHT)
         }
+        return true
     }
 
     private fun captureFrameNow() {
-        if (destroyed) return
+        if (!canRenderComposeView(destroyed, composeView.isAttachedToWindow)) {
+            if (!destroyed) pendingCaptureOnAttach = true
+            return
+        }
         Snapshot.sendApplyNotifications()
-        measureAndLayoutIfNeeded()
+        if (!measureAndLayoutIfNeeded()) return
 
         captureCanvas.drawColor(AndroidColor.TRANSPARENT, PorterDuff.Mode.CLEAR)
         composeView.draw(captureCanvas)

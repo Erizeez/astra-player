@@ -1,6 +1,8 @@
 package com.astra.xrplayer
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class XrHudAndPinchTest {
@@ -23,5 +25,13 @@ class XrHudAndPinchTest {
         val (xm, ym) = ComposeXrHudHost.clampUvToPixels(0.5f, 0.25f)
         assertEquals(ComposeXrHudHost.WIDTH * 0.5f, xm, 1e-4f)
         assertEquals(ComposeXrHudHost.HEIGHT * 0.25f, ym, 1e-4f)
+    }
+
+    @Test
+    fun canRenderComposeViewRequiresAttachedAndNotDestroyed() {
+        assertTrue(ComposeXrHudHost.canRenderComposeView(destroyed = false, attachedToWindow = true))
+        assertFalse(ComposeXrHudHost.canRenderComposeView(destroyed = false, attachedToWindow = false))
+        assertFalse(ComposeXrHudHost.canRenderComposeView(destroyed = true, attachedToWindow = true))
+        assertFalse(ComposeXrHudHost.canRenderComposeView(destroyed = true, attachedToWindow = false))
     }
 }
