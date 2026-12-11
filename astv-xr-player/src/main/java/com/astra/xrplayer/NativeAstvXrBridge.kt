@@ -45,6 +45,13 @@ object NativeAstvXrBridge {
     @Volatile
     private var loaded = false
 
+    fun isLoaded(): Boolean = loaded
+
+    fun stopSessionIfLoaded(waitJoin: Boolean, reason: String) {
+        if (!loaded) return
+        runCatching { nativeStopSession(waitJoin, reason) }
+    }
+
     fun ensureLoaded(): Boolean {
         if (loaded) return true
         synchronized(this) {

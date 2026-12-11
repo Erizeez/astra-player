@@ -101,6 +101,17 @@ android {
     kotlinOptions {
         jvmTarget = "11"
     }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+
+    lint {
+        abortOnError = true
+        checkOnly += setOf("NewApi", "InlinedApi", "WrongThread")
+    }
 }
 
 dependencies {
@@ -116,4 +127,5 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
 }

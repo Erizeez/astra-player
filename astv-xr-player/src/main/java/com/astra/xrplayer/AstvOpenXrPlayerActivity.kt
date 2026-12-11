@@ -750,7 +750,7 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        NativeAstvXrBridge.nativeStopSession(false, "back_pressed")
+        NativeAstvXrBridge.stopSessionIfLoaded(false, "back_pressed")
         super.onBackPressed()
     }
 
@@ -759,7 +759,7 @@ class AstvOpenXrPlayerActivity : ComponentActivity(), XrPlayerNativeCallbacks {
         composeHudHost?.destroy()
         composeHudHost = null
         emitPacingSummaryOnce()
-        NativeAstvXrBridge.nativeStopSession(true, "activity_destroyed")
+        NativeAstvXrBridge.stopSessionIfLoaded(true, "activity_destroyed")
         releaseDecodersAndSurfaces()
         if (bridgeBound) {
             runCatching { unbindService(bridgeConn) }

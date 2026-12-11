@@ -53,7 +53,7 @@ jobs:
         run: |
           python3 -m unittest tools/astv/test_astv_pack.py
           chmod +x gradlew
-          ./gradlew :astv-core:testDebugUnitTest :astv-xr-player:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :astv-xr-player:assembleDebug --stacktrace
+          ./gradlew :astv-core:testDebugUnitTest :astv-xr-player:testDebugUnitTest :app:testDebugUnitTest :astv-xr-player:lintDebug :app:assembleDebug :astv-xr-player:assembleDebug --stacktrace
 
       - name: Upload unit test report
         if: always()
